@@ -1,3 +1,6 @@
+mod: Use deepseek to optimize branchless operations and Gemini to optimize sse2 assembly encoding: VP8Decode.
+     In tests using 4K images, libwebp.dll takes 200ms; this SSE2 branch takes 300ms (64-bit) and 350ms (32-bit), while the original author's code takes 700ms.
+     
 # Webp for Delphi and Lazarus
 
 Can encode and decode without any DLLs or other binaries.
