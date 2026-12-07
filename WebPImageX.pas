@@ -16,9 +16,9 @@
 
 interface
 
-uses Classes, Graphics, SysUtils, Math, Types, Dialogs,
+uses Classes, Graphics, SysUtils, Math, Types,
      {$IFDEF FPC}IntfGraphics, FPImage, GraphType,{$ENDIF}
-     WebPDec, WebPEnc, BitmapEveryX;
+     WebPDec, WebPEnc, BitmapEveryX, PngImage;
 
   { TWebpImage }
 type
@@ -34,13 +34,14 @@ type
   protected
     procedure Draw(ACanvas: TCanvas; const Rect: TRect); override;
   //    function GetEmpty: Boolean; virtual; abstract;
+    function GetEmpty: Boolean; override;
     function GetHeight: Integer; override;
     function GetTransparent: Boolean; override;
     function GetWidth: Integer; override;
     procedure SetHeight(Value: Integer); override;
     procedure SetTransparent(Value: Boolean); override;
     procedure SetWidth(Value: Integer);override;
-
+    procedure AssignTo(Dest: TPersistent);override;
   public
     procedure Assign(Source: TPersistent); override;
     procedure LoadFromStream(Stream: TStream); override;
@@ -201,9 +202,18 @@ begin
   inherited Destroy;
 end;
 
-function TWebpImage.ToBitmap: TBitmap;
+
+procedure TWebpImage.AssignTo(Dest: TPersistent);
 begin
-  Result := FBmp;
+  if Dest is TPngImage then
+    TPngImage(Dest).Assign(FBmp)
+  else
+  inherited;
+end;
+
+function TWebpImage.GetEmpty: Boolean;
+begin
+  result := FBmp.Empty;
 end;
 
 initialization

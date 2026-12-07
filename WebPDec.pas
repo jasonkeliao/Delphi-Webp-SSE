@@ -19,6 +19,14 @@
 
 interface
 
+uses Windows, SysUtils;
+
+{$IF CompilerVersion = 20.0}
+type
+  NativeUInt = UINT_PTR;
+  NativeInt = INT_PTR;
+{$IFEND}
+
 // All output buffers allocated with GetMem; caller frees with FreeMem.
 function WebPGetInfo(Data: PByte; DataSize: NativeUInt;
   out Width, Height: Integer): Boolean;
@@ -33,8 +41,47 @@ function WebPDecodeRGB(Data: PByte; DataSize: NativeUInt;
 function WebPDecodeBGR(Data: PByte; DataSize: NativeUInt;
   out Width, Height: Integer): PByte;
 procedure WebPFree(ptr: Pointer);
-
+{$IFDEF OUTTK}
+procedure OutTk(Over: Boolean = False; OverCount: Boolean = True);
+{$ENDIF}
 implementation
+
+{$IFDEF OUTTK}
+var
+  OutTkCount: Integer = 0;
+
+var
+  tk : Int64 = 0;
+  tk2 : Int64 = 0;
+  tkf : Int64 = 0;
+procedure OutTk(Over: Boolean = False; OverCount: Boolean = True);
+begin
+  if tk = 0 then
+  begin
+    if tkf = 0 then
+      QueryPerformanceFrequency(tkf);
+    QueryPerformanceCounter(tk);
+  end
+  else
+  begin
+    QueryPerformanceCounter(tk2);
+    OutputDebugString(pchar('webp'+inttostr(OutTkCount)+':  '+format('%.2f', [(tk2 - tk)/tkf *1000])));
+    inc(OutTkCount);
+  end;
+  if Over then
+  begin
+    tk := 0;
+    if OverCount then OutTkCount := 0;
+  end
+  else
+    QueryPerformanceCounter(tk);
+end;
+{$ELSE}
+procedure OutTk(Over: Boolean = False); inline;
+begin
+end;
+{$ENDIF}
+
 {$POINTERMATH ON}
 
 // ============================================================
@@ -531,6 +578,15 @@ type
     Value: Cardinal;
   end;
 
+{$DEFINE DEEPSEEK}
+{$IFDEF CPUX64}
+  {$DEFINE HAVSSE2}
+{$ELSE}
+  {$IFDEF DEEPSEEK}
+    {$DEFINE X86SSE2}
+    {$DEFINE HAVSSE2}
+  {$ENDIF}
+{$ENDIF}
 // ============================================================
 // HELPER FUNCTIONS
 // ============================================================
@@ -538,6 +594,7 @@ type
 // Arithmetic right shift by n bits (FPC's shr is logical/unsigned).
 // Equivalent to C's (v >> n) for signed int32.
 // Uses the identity: sar(v,n) = ~(~v >> n) for negative v, v>>n for positive v.
+{$IFNDEF DEEPSEEK}
 function SarI(v, n: Integer): Integer; inline;
 begin
   if v >= 0 then Result := v shr n
@@ -557,6 +614,32 @@ begin
   else if v > M then Result := M
   else Result := v;
 end;
+{$ELSE}
+
+function SarI(v, n: Integer): Integer; inline;
+begin
+  // -Ord(v < 0) 会在 v 为负数时生成 -1 ($FFFFFFFF)，正数时生成 0
+  // 然后将其左移 (32 - n) 位，与原数进行 OR 操作
+  Result := (v shr n) or (-Ord(v < 0) shl (32 - n));
+end;
+
+// 优化后的 ClipMax
+function ClipMax(v, M: Integer): Integer; inline;
+begin
+  // 1. 处理下界：如果 v < 0，通过掩码将其变为 0；如果 v >= 0，保持 v
+  v := v and (not SarI(v, 31));
+
+  // 2. 处理上界：如果 v > M，通过掩码将其变为 M；否则保持 v
+  Result := v - ((v - M) and (not SarI(v - M, 31)));
+end;
+
+// 优化后的 Clip8b
+function Clip8b(v: Integer): Byte; inline;
+begin
+  // 直接复用无分支的 ClipMax 处理 0..255，然后截断为 Byte
+  Result := Byte(ClipMax(v, 255));
+end;
+{$ENDIF}
 
 // YUV → RGB (libwebp formulas from yuv.h)
 function MultHi(v, c: Integer): Integer; inline;
@@ -718,6 +801,7 @@ end;
 //     VP8RdGetBit gives Range=127, Bits unchanged;
 //     VP8RdGetSigned gives Range=255, Bits-=1.
 //   Using VP8RdGetSigned matches the C reference decoder exactly.
+{$IFNDEF DEEPSEEK}
 function VP8RdGetSigned(var R: TVP8Rd; v: Integer): Integer; inline;
 var
   pos: Integer;
@@ -736,6 +820,66 @@ begin
   Dec(R.Val, UInt64((split + 1) and UInt32(mask)) shl pos);  // use original pos, not decremented
   Result := (v xor mask) - mask;                // v if mask=0, -v if mask=-1
 end;
+{$ELSE}
+{// 优化后的 VP8RdGetSigned
+function VP8RdGetSigned(var R: TVP8Rd; v: Integer): Integer; inline;
+var
+  pos, split, value: Integer;
+begin
+  if R.Bits < 0 then VP8RdLoadByte(R);
+
+  pos   := R.Bits;
+  split := Integer(R.Range shr 1);
+  value := Integer(R.Val shr pos);
+
+  R.Bits := pos - 1;
+
+  // value 与 split 比较，决定符号位（0 或 1）
+  if value > split then
+  begin
+    // 符号位为 1（负数）
+    // 原逻辑: Inc(R.Range, UInt32(-1)) => R.Range - 1
+    R.Range := (R.Range - 1) or 1;
+
+    // 核心优化：UInt32(split + 1) shl pos 保证在 32 位内完成计算
+    // 避免 64 位移位带来的性能损耗
+    R.Val := R.Val - UInt64(UInt32(split + 1) shl pos);
+
+    Result := -v;
+  end
+  else
+  begin
+    // 符号位为 0（正数）
+    R.Range := R.Range or 1;
+    Result := v;
+  end;
+end;        }
+function VP8RdGetSigned(var R: TVP8Rd; v: Integer): Integer; inline;
+var
+  pos: Integer;
+  split, value, mask: UInt32;
+begin
+  if R.Bits < 0 then VP8RdLoadByte(R);
+
+  pos   := R.Bits;
+  split := R.Range shr 1;
+  value := UInt32(R.Val shr pos);
+
+  // 【核心优化】无分支获取符号掩码
+  // 如果 value > split，mask = $FFFFFFFF；否则 mask = 0
+  mask := UInt32(-Ord(value > split));
+
+  R.Bits := pos - 1;
+  Inc(R.Range, mask); // 如果 mask = $FFFFFFFF，等价于 Dec(Range)
+  R.Range := R.Range or 1;
+
+  // 无分支更新 Val
+  Dec(R.Val, UInt64((split + 1) and mask) shl pos);
+
+  // 无分支正负号计算：如果 mask 全1，返回 -v；否则返回 v
+  Result := (v xor Integer(mask)) - Integer(mask);
+end;
+{$ENDIF}
 
 function VP8RdGetValue(var R: TVP8Rd; N: Integer): Cardinal; inline;
 var i: Integer;
@@ -1137,6 +1281,7 @@ end;
 //   p[0]=EOB check, p[1]=zero/nonzero, p[2..]=value decode
 //   BandsPtr[n] already incorporates kBands mapping (DO NOT apply kBands again)
 // Returns position of last non-zero coeff + 1 (i.e. 0 = all-zero)
+{$IFNDEF DEEPSEEK}
 function VP8GetCoeffsFast(var BR: TVP8Rd;
   const BandsPtr: TBandPtrsRow;
   StartCtx, First: Integer;
@@ -1227,7 +1372,1139 @@ begin
   end;
   Result := n;
 end;
+{$ELSE}
 
+{$IFDEF CPUX64}
+// 辅助常量表指针（供汇编查表）
+const
+  kCatTables: array[0..3] of PByte = (@kCat3[0], @kCat4[0], @kCat5[0], @kCat6[0]);
+// 辅助函数：严格使用指针偏移 (p + N)^ 避免方括号丢失，100% 还原原版大系数解码
+function DecodeLargeCoeffHelper(var BR: TVP8Rd; p: PByte): Integer;
+var
+  v, bit1, bit0, cat: Integer;
+  tab: PByte;
+begin
+  while BR.Range < 127 do
+  begin
+    BR.Range := BR.Range * 2 + 1;
+    Dec(BR.Bits);
+    if BR.Bits < 0 then VP8RdLoadByte(BR);
+  end;
+
+  if VP8RdGetBit(BR, (p + 3)^) = 0 then
+  begin
+    if VP8RdGetBit(BR, (p + 4)^) = 0 then
+      v := 2
+    else
+      v := 3 + VP8RdGetBit(BR, (p + 5)^);
+  end else if VP8RdGetBit(BR, (p + 6)^) = 0 then
+  begin
+    if VP8RdGetBit(BR, (p + 7)^) = 0 then
+      v := 5 + VP8RdGetBit(BR, 159)
+    else
+    begin
+      v := 7 + 2 * VP8RdGetBit(BR, 165);
+      v := v + VP8RdGetBit(BR, 145);
+    end;
+  end else
+  begin
+    bit1 := VP8RdGetBit(BR, (p + 8)^);
+    bit0 := VP8RdGetBit(BR, (p + 9 + bit1)^);
+    cat  := 2 * bit1 + bit0;
+    case cat of
+      0: tab := @kCat3[0];
+      1: tab := @kCat4[0];
+      2: tab := @kCat5[0];
+      3: tab := @kCat6[0];
+      else tab := @kCat3[0];
+    end;
+    v := 0;
+    while tab^ <> 0 do
+    begin
+      v := v * 2 + VP8RdGetBit(BR, tab^);
+      Inc(tab);
+    end;
+    v := v + 3 + (8 shl cat);
+  end;
+  Result := v;
+end;
+
+function VP8GetCoeffsFast(var BR: TVP8Rd;
+  const BandsPtr: TBandPtrsRow;
+  StartCtx, First: Integer;
+  Dq0, Dq1: Integer;
+  Coeffs: PInt16): Integer;
+asm
+  .NOFRAME
+  push      rbx
+  push      rsi
+  push      rdi
+  push      r12
+  push      r13
+  push      r14
+  push      r15
+
+  // 堆栈偏移 (+56): Dq0=[rsp+96], Dq1=[rsp+104], Coeffs=[rsp+112]
+  mov       rbx, rcx                    // RBX = @BR
+  mov       rsi, rdx                    // RSI = @BandsPtr
+  movsxd    rdi, r9d                    // RDI = n (First)
+
+  mov       r12, qword ptr [rbx]        // R12 = BR.Val
+  mov       r13d, dword ptr [rbx + 8]   // R13D = BR.Range
+  mov       r14d, dword ptr [rbx + 12]  // R14D = BR.Bits
+
+  // R15 = @(BandsPtr[n]^.Probas[StartCtx, 0])
+  mov       r15, qword ptr [rsi + rdi * 8]
+  imul      eax, r8d, 11
+  add       r15, rax
+
+@MainLoop:
+  cmp       rdi, 16
+  jge       @Finish
+
+  // 1. 检查 p[0] (EOB)
+  movzx     eax, byte ptr [r15]
+  test      r14d, r14d
+  jns       @NoLoad1
+  mov       rdx, qword ptr [rbx + 16]
+  cmp       rdx, qword ptr [rbx + 24]
+  jae       @Eof1
+  movzx     ecx, byte ptr [rdx]
+  inc       qword ptr [rbx + 16]
+  shl       r12, 8
+  or        r12, rcx
+  add       r14d, 8
+  jmp       @NoLoad1
+@Eof1:
+  shl       r12, 8
+  add       r14d, 8
+@NoLoad1:
+  imul      eax, r13d
+  shr       eax, 8                      // eax = split (32位零扩展至 RAX)
+  mov       rdx, r12
+  mov       ecx, r14d
+  shr       rdx, cl
+  cmp       edx, eax
+  ja        @Bit1_P0
+
+  mov       r13d, eax
+@Norm0_P0:
+  cmp       r13d, 127
+  jge       @Finish
+  lea       r13d, [r13d * 2 + 1]
+  dec       r14d
+  jns       @Norm0_P0
+  mov       rdx, qword ptr [rbx + 16]
+  cmp       rdx, qword ptr [rbx + 24]
+  jae       @Eof0_P0
+  movzx     ecx, byte ptr [rdx]
+  inc       qword ptr [rbx + 16]
+  shl       r12, 8
+  or        r12, rcx
+  add       r14d, 8
+  jmp       @Norm0_P0
+@Eof0_P0:
+  shl       r12, 8
+  add       r14d, 8
+  jmp       @Norm0_P0
+
+@Bit1_P0:
+  sub       r13d, eax
+  dec       r13d
+  inc       eax
+  mov       eax, eax                    // 强制清零 RAX 高 32 位!
+  mov       ecx, r14d
+  shl       rax, cl
+  sub       r12, rax
+@Norm1_P0:
+  cmp       r13d, 127
+  jge       @ZeroRunLoop
+  lea       r13d, [r13d * 2 + 1]
+  dec       r14d
+  jns       @Norm1_P0
+  mov       rdx, qword ptr [rbx + 16]
+  cmp       rdx, qword ptr [rbx + 24]
+  jae       @Eof1_P0
+  movzx     ecx, byte ptr [rdx]
+  inc       qword ptr [rbx + 16]
+  shl       r12, 8
+  or        r12, rcx
+  add       r14d, 8
+  jmp       @Norm1_P0
+@Eof1_P0:
+  shl       r12, 8
+  add       r14d, 8
+  jmp       @Norm1_P0
+
+  // 2. 零游程循环: while GetBit(p[1]) == 0
+@ZeroRunLoop:
+  movzx     eax, byte ptr [r15 + 1]
+  test      r14d, r14d
+  jns       @NoLoad2
+  mov       rdx, qword ptr [rbx + 16]
+  cmp       rdx, qword ptr [rbx + 24]
+  jae       @Eof2
+  movzx     ecx, byte ptr [rdx]
+  inc       qword ptr [rbx + 16]
+  shl       r12, 8
+  or        r12, rcx
+  add       r14d, 8
+  jmp       @NoLoad2
+@Eof2:
+  shl       r12, 8
+  add       r14d, 8
+@NoLoad2:
+  imul      eax, r13d
+  shr       eax, 8
+  mov       rdx, r12
+  mov       ecx, r14d
+  shr       rdx, cl
+  cmp       edx, eax
+  ja        @NonZeroCoeff
+
+  mov       r13d, eax
+@Norm0_P1:
+  cmp       r13d, 127
+  jge       @AdvanceZero
+  lea       r13d, [r13d * 2 + 1]
+  dec       r14d
+  jns       @Norm0_P1
+  mov       rdx, qword ptr [rbx + 16]
+  cmp       rdx, qword ptr [rbx + 24]
+  jae       @Eof0_P1
+  movzx     ecx, byte ptr [rdx]
+  inc       qword ptr [rbx + 16]
+  shl       r12, 8
+  or        r12, rcx
+  add       r14d, 8
+  jmp       @Norm0_P1
+@Eof0_P1:
+  shl       r12, 8
+  add       r14d, 8
+  jmp       @Norm0_P1
+
+@AdvanceZero:
+  inc       rdi
+  cmp       rdi, 16
+  jge       @Finish
+  mov       r15, qword ptr [rsi + rdi * 8] // ctx = 0
+  jmp       @ZeroRunLoop
+
+@NonZeroCoeff:
+  sub       r13d, eax
+  dec       r13d
+  inc       eax
+  mov       eax, eax                    // 强制清零 RAX 高 32 位!
+  mov       ecx, r14d
+  shl       rax, cl
+  sub       r12, rax
+@Norm1_P1:
+  cmp       r13d, 127
+  jge       @DecodeValue
+  lea       r13d, [r13d * 2 + 1]
+  dec       r14d
+  jns       @Norm1_P1
+  mov       rdx, qword ptr [rbx + 16]
+  cmp       rdx, qword ptr [rbx + 24]
+  jae       @Eof1_P1
+  movzx     ecx, byte ptr [rdx]
+  inc       qword ptr [rbx + 16]
+  shl       r12, 8
+  or        r12, rcx
+  add       r14d, 8
+  jmp       @Norm1_P1
+@Eof1_P1:
+  shl       r12, 8
+  add       r14d, 8
+  jmp       @Norm1_P1
+
+@DecodeValue:
+  // 3. 检查 p[2]
+  movzx     eax, byte ptr [r15 + 2]
+  test      r14d, r14d
+  jns       @NoLoad3
+  mov       rdx, qword ptr [rbx + 16]
+  cmp       rdx, qword ptr [rbx + 24]
+  jae       @Eof3
+  movzx     ecx, byte ptr [rdx]
+  inc       qword ptr [rbx + 16]
+  shl       r12, 8
+  or        r12, rcx
+  add       r14d, 8
+  jmp       @NoLoad3
+@Eof3:
+  shl       r12, 8
+  add       r14d, 8
+@NoLoad3:
+  imul      eax, r13d
+  shr       eax, 8
+  mov       rdx, r12
+  mov       ecx, r14d
+  shr       rdx, cl
+  cmp       edx, eax
+  ja        @LargeValue
+
+  mov       r13d, eax
+@Norm0_P2:
+  cmp       r13d, 127
+  jge       @SetCtx1
+  lea       r13d, [r13d * 2 + 1]
+  dec       r14d
+  jns       @Norm0_P2
+  mov       rdx, qword ptr [rbx + 16]
+  cmp       rdx, qword ptr [rbx + 24]
+  jae       @Eof0_P2
+  movzx     ecx, byte ptr [rdx]
+  inc       qword ptr [rbx + 16]
+  shl       r12, 8
+  or        r12, rcx
+  add       r14d, 8
+  jmp       @Norm0_P2
+@Eof0_P2:
+  shl       r12, 8
+  add       r14d, 8
+  jmp       @Norm0_P2
+
+@SetCtx1:
+  mov       r8d, 1
+  mov       r15, qword ptr [rsi + rdi * 8 + 8]
+  add       r15, 11                     // ctx = 1
+  jmp       @ApplySign
+
+@LargeValue:
+  sub       r13d, eax
+  dec       r13d
+  inc       eax
+  mov       eax, eax                    // 强制清零 RAX 高 32 位!
+  mov       ecx, r14d
+  shl       rax, cl
+  sub       r12, rax
+
+  mov       qword ptr [rbx], r12
+  mov       dword ptr [rbx + 8], r13d
+  mov       dword ptr [rbx + 12], r14d
+
+  sub       rsp, 32
+  mov       rcx, rbx
+  mov       rdx, r15
+  call      DecodeLargeCoeffHelper
+  add       rsp, 32
+  mov       r8d, eax
+
+  mov       r12, qword ptr [rbx]
+  mov       r13d, dword ptr [rbx + 8]
+  mov       r14d, dword ptr [rbx + 12]
+
+  mov       r15, qword ptr [rsi + rdi * 8 + 8]
+  add       r15, 22                     // ctx = 2
+
+@ApplySign:
+  // 4. 符号位解码
+  test      r14d, r14d
+  jns       @NoLoadSign
+  mov       rdx, qword ptr [rbx + 16]
+  cmp       rdx, qword ptr [rbx + 24]
+  jae       @EofSign
+  movzx     ecx, byte ptr [rdx]
+  inc       qword ptr [rbx + 16]
+  shl       r12, 8
+  or        r12, rcx
+  add       r14d, 8
+  jmp       @NoLoadSign
+@EofSign:
+  shl       r12, 8
+  add       r14d, 8
+@NoLoadSign:
+  mov       eax, r13d
+  shr       eax, 1                      // split = Range >> 1
+  mov       rdx, r12
+  mov       ecx, r14d
+  shr       rdx, cl                     // value = Val >> pos
+  mov       r9d, eax
+  sub       r9d, edx
+  sar       r9d, 31                     // r9d = mask
+
+  dec       r14d
+  add       r13d, r9d
+  or        r13d, 1
+
+  inc       eax
+  and       eax, r9d
+  mov       eax, eax                    // 强制清零 RAX 高 32 位!
+  shl       rax, cl
+  sub       r12, rax
+
+  xor       r8d, r9d
+  sub       r8d, r9d
+
+  // 5. 反量化写入
+  test      rdi, rdi
+  jnz       @UseDq1
+  imul      r8d, dword ptr [rsp + 96]
+  jmp       @StoreCoeff
+@UseDq1:
+  imul      r8d, dword ptr [rsp + 104]
+@StoreCoeff:
+  lea       rax, [rip + kZigzag]
+  movzx     ecx, byte ptr [rax + rdi]
+  mov       rdx, qword ptr [rsp + 112]
+  mov       word ptr [rdx + rcx * 2], r8w
+
+  inc       rdi
+  jmp       @MainLoop
+
+@Finish:
+  mov       qword ptr [rbx], r12
+  mov       dword ptr [rbx + 8], r13d
+  mov       dword ptr [rbx + 12], r14d
+  mov       eax, edi
+
+  pop       r15
+  pop       r14
+  pop       r13
+  pop       r12
+  pop       rdi
+  pop       rsi
+  pop       rbx
+end;
+{$ELSE}
+{$IFDEF X86SSE2}
+// 32 位辅助函数：大系数解码（使用指针偏移 (p + N)^ 保证100%精确）
+function DecodeLargeCoeffHelper32(var BR: TVP8Rd; p: PByte): Integer;
+var
+  v, bit1, bit0, cat: Integer;
+  tab: PByte;
+begin
+  while BR.Range < 127 do
+  begin
+    BR.Range := BR.Range * 2 + 1;
+    Dec(BR.Bits);
+    if BR.Bits < 0 then VP8RdLoadByte(BR);
+  end;
+
+  if VP8RdGetBit(BR, (p + 3)^) = 0 then
+  begin
+    if VP8RdGetBit(BR, (p + 4)^) = 0 then
+      v := 2
+    else
+      v := 3 + VP8RdGetBit(BR, (p + 5)^);
+  end else if VP8RdGetBit(BR, (p + 6)^) = 0 then
+  begin
+    if VP8RdGetBit(BR, (p + 7)^) = 0 then
+      v := 5 + VP8RdGetBit(BR, 159)
+    else
+    begin
+      v := 7 + 2 * VP8RdGetBit(BR, 165);
+      v := v + VP8RdGetBit(BR, 145);
+    end;
+  end else
+  begin
+    bit1 := VP8RdGetBit(BR, (p + 8)^);
+    bit0 := VP8RdGetBit(BR, (p + 9 + bit1)^);
+    cat  := 2 * bit1 + bit0;
+    case cat of
+      0: tab := @kCat3;
+      1: tab := @kCat4;
+      2: tab := @kCat5;
+      else tab := @kCat6;
+    end;
+    v := 0;
+    while tab^ <> 0 do
+    begin
+      v := v * 2 + VP8RdGetBit(BR, tab^);
+      Inc(tab);
+    end;
+    v := v + 3 + (8 shl cat);
+  end;
+  Result := v;
+end;
+// =========================================================================
+// 32 位纯汇编 SSE2 寄存器驻留版：VP8GetCoeffsFast
+// 技巧：利用 XMM0 驻留 64 位 BR.Val，解放通用寄存器给 Range / Bits / 指针!
+// Win32 Delphi register 调用约定:
+//   EAX = @BR, EDX = @BandsPtr, ECX = StartCtx
+//   堆栈参数 (通过符号名安全读取): First, Dq0, Dq1, Coeffs
+// =========================================================================
+function VP8GetCoeffsFast(var BR: TVP8Rd;
+  const BandsPtr: TBandPtrsRow;
+  StartCtx, First: Integer;
+  Dq0, Dq1: Integer;
+  Coeffs: PInt16): Integer;
+asm
+  // 编译器已在入口自动生成: push ebp; mov ebp, esp
+  push      ebx
+  push      esi
+  push      edi
+
+  mov       ebx, eax                    // EBX = @BR
+  mov       esi, First                  // ESI = n (First)
+
+  // 计算初始概率指针 EDI = PByte(BandsPtr[n]) + StartCtx * 11
+  mov       edi, dword ptr [edx + esi * 4]
+  imul      eax, ecx, 11
+  add       edi, eax
+
+  movd      xmm5, edx                   // XMM5 低32位保存 @BandsPtr
+
+  // 加载 BR 核心状态到 XMM 寄存器
+  movq      xmm0, qword ptr [ebx]       // XMM0 = BR.Val (64位)
+  movd      xmm6, dword ptr [ebx + 8]   // XMM6 = BR.Range
+  movd      xmm7, dword ptr [ebx + 12]  // XMM7 = BR.Bits
+
+  mov       eax, 8
+  movd      xmm4, eax                   // XMM4 = 8
+
+@MainLoop:
+  cmp       esi, 16
+  jge       @Finish
+
+  // ================= 1. 检查 p[0] (EOB 结束标记) =================
+  movd      ecx, xmm7
+  test      ecx, ecx
+  jns       @NoLoad1
+  mov       eax, dword ptr [ebx + 16]   // BR.Buf (偏移 16)
+  cmp       eax, dword ptr [ebx + 20]   // BR.BufEnd (32位下偏移为 20!)
+  jae       @Eof1
+  movzx     edx, byte ptr [eax]
+  inc       dword ptr [ebx + 16]
+  psllq     xmm0, xmm4
+  movd      xmm1, edx
+  por       xmm0, xmm1
+  add       ecx, 8
+  movd      xmm7, ecx
+  jmp       @NoLoad1
+@Eof1:
+  mov       byte ptr [ebx + 24], 1      // BR.Eof := True (偏移 24)
+  psllq     xmm0, xmm4
+  add       ecx, 8
+  movd      xmm7, ecx
+
+@NoLoad1:
+  movzx     eax, byte ptr [edi]         // p[0]
+  movd      edx, xmm6
+  imul      eax, edx
+  shr       eax, 8
+
+  movdqa    xmm1, xmm0
+  psrlq     xmm1, xmm7
+  movd      edx, xmm1
+  cmp       edx, eax
+  ja        @Bit1_P0
+
+  // bit = 0 (EOB 命中!)
+  movd      xmm6, eax
+@Norm0_P0:
+  movd      edx, xmm6
+  cmp       edx, 127
+  jge       @Finish
+  lea       edx, [edx * 2 + 1]
+  movd      xmm6, edx
+  movd      ecx, xmm7
+  dec       ecx
+  movd      xmm7, ecx
+  jns       @Norm0_P0
+  mov       eax, dword ptr [ebx + 16]
+  cmp       eax, dword ptr [ebx + 20]
+  jae       @Eof0_P0
+  movzx     edx, byte ptr [eax]
+  inc       dword ptr [ebx + 16]
+  psllq     xmm0, xmm4
+  movd      xmm1, edx
+  por       xmm0, xmm1
+  add       ecx, 8
+  movd      xmm7, ecx
+  jmp       @Norm0_P0
+@Eof0_P0:
+  mov       byte ptr [ebx + 24], 1
+  psllq     xmm0, xmm4
+  add       ecx, 8
+  movd      xmm7, ecx
+  jmp       @Norm0_P0
+
+@Bit1_P0:
+  movd      edx, xmm6
+  sub       edx, eax
+  dec       edx
+  movd      xmm6, edx
+  inc       eax
+  movd      xmm1, eax
+  psllq     xmm1, xmm7
+  psubq     xmm0, xmm1
+@Norm1_P0:
+  movd      edx, xmm6
+  cmp       edx, 127
+  jge       @ZeroRunLoop
+  lea       edx, [edx * 2 + 1]
+  movd      xmm6, edx
+  movd      ecx, xmm7
+  dec       ecx
+  movd      xmm7, ecx
+  jns       @Norm1_P0
+  mov       eax, dword ptr [ebx + 16]
+  cmp       eax, dword ptr [ebx + 20]
+  jae       @Eof1_P0
+  movzx     edx, byte ptr [eax]
+  inc       dword ptr [ebx + 16]
+  psllq     xmm0, xmm4
+  movd      xmm1, edx
+  por       xmm0, xmm1
+  add       ecx, 8
+  movd      xmm7, ecx
+  jmp       @Norm1_P0
+@Eof1_P0:
+  mov       byte ptr [ebx + 24], 1
+  psllq     xmm0, xmm4
+  add       ecx, 8
+  movd      xmm7, ecx
+  jmp       @Norm1_P0
+
+  // ================= 2. 零游程循环: while GetBit(p[1]) == 0 =================
+@ZeroRunLoop:
+  movd      ecx, xmm7
+  test      ecx, ecx
+  jns       @NoLoad2
+  mov       eax, dword ptr [ebx + 16]
+  cmp       eax, dword ptr [ebx + 20]
+  jae       @Eof2
+  movzx     edx, byte ptr [eax]
+  inc       dword ptr [ebx + 16]
+  psllq     xmm0, xmm4
+  movd      xmm1, edx
+  por       xmm0, xmm1
+  add       ecx, 8
+  movd      xmm7, ecx
+  jmp       @NoLoad2
+@Eof2:
+  mov       byte ptr [ebx + 24], 1
+  psllq     xmm0, xmm4
+  add       ecx, 8
+  movd      xmm7, ecx
+
+@NoLoad2:
+  movzx     eax, byte ptr [edi + 1]     // p[1]
+  movd      edx, xmm6
+  imul      eax, edx
+  shr       eax, 8
+
+  movdqa    xmm1, xmm0
+  psrlq     xmm1, xmm7
+  movd      edx, xmm1
+  cmp       edx, eax
+  ja        @NonZeroCoeff
+
+  movd      xmm6, eax
+@Norm0_P1:
+  movd      edx, xmm6
+  cmp       edx, 127
+  jge       @AdvanceZero
+  lea       edx, [edx * 2 + 1]
+  movd      xmm6, edx
+  movd      ecx, xmm7
+  dec       ecx
+  movd      xmm7, ecx
+  jns       @Norm0_P1
+  mov       eax, dword ptr [ebx + 16]
+  cmp       eax, dword ptr [ebx + 20]
+  jae       @Eof0_P1
+  movzx     edx, byte ptr [eax]
+  inc       dword ptr [ebx + 16]
+  psllq     xmm0, xmm4
+  movd      xmm1, edx
+  por       xmm0, xmm1
+  add       ecx, 8
+  movd      xmm7, ecx
+  jmp       @Norm0_P1
+@Eof0_P1:
+  mov       byte ptr [ebx + 24], 1
+  psllq     xmm0, xmm4
+  add       ecx, 8
+  movd      xmm7, ecx
+  jmp       @Norm0_P1
+
+@AdvanceZero:
+  inc       esi
+  cmp       esi, 16
+  jge       @Finish
+  movd      edx, xmm5
+  mov       edi, dword ptr [edx + esi * 4]
+  jmp       @ZeroRunLoop
+
+@NonZeroCoeff:
+  movd      edx, xmm6
+  sub       edx, eax
+  dec       edx
+  movd      xmm6, edx
+  inc       eax
+  movd      xmm1, eax
+  psllq     xmm1, xmm7
+  psubq     xmm0, xmm1
+@Norm1_P1:
+  movd      edx, xmm6
+  cmp       edx, 127
+  jge       @DecodeValue
+  lea       edx, [edx * 2 + 1]
+  movd      xmm6, edx
+  movd      ecx, xmm7
+  dec       ecx
+  movd      xmm7, ecx
+  jns       @Norm1_P1
+  mov       eax, dword ptr [ebx + 16]
+  cmp       eax, dword ptr [ebx + 20]
+  jae       @Eof1_P1
+  movzx     edx, byte ptr [eax]
+  inc       dword ptr [ebx + 16]
+  psllq     xmm0, xmm4
+  movd      xmm1, edx
+  por       xmm0, xmm1
+  add       ecx, 8
+  movd      xmm7, ecx
+  jmp       @Norm1_P1
+@Eof1_P1:
+  mov       byte ptr [ebx + 24], 1
+  psllq     xmm0, xmm4
+  add       ecx, 8
+  movd      xmm7, ecx
+  jmp       @Norm1_P1
+
+  // ================= 3. 解码系数绝对值: 检查 p[2] =================
+@DecodeValue:
+  movd      ecx, xmm7
+  test      ecx, ecx
+  jns       @NoLoad3
+  mov       eax, dword ptr [ebx + 16]
+  cmp       eax, dword ptr [ebx + 20]
+  jae       @Eof3
+  movzx     edx, byte ptr [eax]
+  inc       dword ptr [ebx + 16]
+  psllq     xmm0, xmm4
+  movd      xmm1, edx
+  por       xmm0, xmm1
+  add       ecx, 8
+  movd      xmm7, ecx
+  jmp       @NoLoad3
+@Eof3:
+  mov       byte ptr [ebx + 24], 1
+  psllq     xmm0, xmm4
+  add       ecx, 8
+  movd      xmm7, ecx
+
+@NoLoad3:
+  movzx     eax, byte ptr [edi + 2]     // p[2]
+  movd      edx, xmm6
+  imul      eax, edx
+  shr       eax, 8
+
+  movdqa    xmm1, xmm0
+  psrlq     xmm1, xmm7
+  movd      edx, xmm1
+  cmp       edx, eax
+  ja        @LargeValue
+
+  // v = 1 高频快速通道
+  movd      xmm6, eax
+@Norm0_P2:
+  movd      edx, xmm6
+  cmp       edx, 127
+  jge       @SetCtx1
+  lea       edx, [edx * 2 + 1]
+  movd      xmm6, edx
+  movd      ecx, xmm7
+  dec       ecx
+  movd      xmm7, ecx
+  jns       @Norm0_P2
+  mov       eax, dword ptr [ebx + 16]
+  cmp       eax, dword ptr [ebx + 20]
+  jae       @Eof0_P2
+  movzx     edx, byte ptr [eax]
+  inc       dword ptr [ebx + 16]
+  psllq     xmm0, xmm4
+  movd      xmm1, edx
+  por       xmm0, xmm1
+  add       ecx, 8
+  movd      xmm7, ecx
+  jmp       @Norm0_P2
+@Eof0_P2:
+  mov       byte ptr [ebx + 24], 1
+  psllq     xmm0, xmm4
+  add       ecx, 8
+  movd      xmm7, ecx
+  jmp       @Norm0_P2
+
+@SetCtx1:
+  mov       ecx, 1
+  movd      edx, xmm5
+  mov       edi, dword ptr [edx + esi * 4 + 4]
+  add       edi, 11
+  jmp       @ApplySign
+
+@LargeValue:
+  movd      edx, xmm6
+  sub       edx, eax
+  dec       edx
+  movd      xmm6, edx
+  inc       eax
+  movd      xmm1, eax
+  psllq     xmm1, xmm7
+  psubq     xmm0, xmm1
+
+  movq      qword ptr [ebx], xmm0
+  movd      dword ptr [ebx + 8], xmm6
+  movd      dword ptr [ebx + 12], xmm7
+
+  sub       esp, 8
+  movd      dword ptr [esp], xmm5
+
+  mov       eax, ebx
+  mov       edx, edi
+  call      DecodeLargeCoeffHelper32
+  mov       ecx, eax
+
+  movd      xmm5, dword ptr [esp]
+  add       esp, 8
+  mov       eax, 8
+  movd      xmm4, eax
+
+  movq      xmm0, qword ptr [ebx]
+  movd      xmm6, dword ptr [ebx + 8]
+  movd      xmm7, dword ptr [ebx + 12]
+
+  movd      edx, xmm5
+  mov       edi, dword ptr [edx + esi * 4 + 4]
+  add       edi, 22
+
+  // ================= 4. 符号位解码 =================
+@ApplySign:
+  push      ecx                         // 暂存绝对值 v
+
+  movd      ecx, xmm7
+  test      ecx, ecx
+  jns       @NoLoadSign
+  mov       eax, dword ptr [ebx + 16]
+  cmp       eax, dword ptr [ebx + 20]
+  jae       @EofSign
+  movzx     edx, byte ptr [eax]
+  inc       dword ptr [ebx + 16]
+  psllq     xmm0, xmm4
+  movd      xmm1, edx
+  por       xmm0, xmm1
+  add       ecx, 8
+  movd      xmm7, ecx
+  jmp       @NoLoadSign
+@EofSign:
+  mov       byte ptr [ebx + 24], 1
+  psllq     xmm0, xmm4
+  add       ecx, 8
+  movd      xmm7, ecx
+
+@NoLoadSign:
+  movd      eax, xmm6
+  shr       eax, 1
+
+  movdqa    xmm1, xmm0
+  psrlq     xmm1, xmm7
+  movd      edx, xmm1
+
+  mov       ecx, eax
+  sub       ecx, edx
+  sar       ecx, 31
+
+  movd      edx, xmm7
+  dec       edx
+  movd      xmm7, edx
+
+  movd      edx, xmm6
+  add       edx, ecx
+  or        edx, 1
+  movd      xmm6, edx
+
+  inc       eax
+  and       eax, ecx
+  movd      xmm1, eax
+  movd      edx, xmm7
+  inc       edx
+  movd      xmm2, edx
+  psllq     xmm1, xmm2
+  psubq     xmm0, xmm1
+
+  pop       eax                         // 弹出绝对值 v
+  xor       eax, ecx
+  sub       eax, ecx
+
+  // ================= 5. 反量化并写入 Coeffs =================
+  test      esi, esi
+  jnz       @UseDq1
+  imul      eax, Dq0
+  jmp       @StoreCoeff
+@UseDq1:
+  imul      eax, Dq1
+@StoreCoeff:
+  movzx     ecx, byte ptr [kZigzag + esi]
+  mov       edx, Coeffs
+  mov       word ptr [edx + ecx * 2], ax
+
+  inc       esi
+  jmp       @MainLoop
+
+@Finish:
+  movq      qword ptr [ebx], xmm0
+  movd      dword ptr [ebx + 8], xmm6
+  movd      dword ptr [ebx + 12], xmm7
+
+  mov       eax, esi
+
+  pop       edi
+  pop       esi
+  pop       ebx
+end;
+
+{$ELSE}
+function VP8GetCoeffsFast(var BR: TVP8Rd;
+  const BandsPtr: TBandPtrsRow;
+  StartCtx, First: Integer;
+  Dq0, Dq1: Integer;
+  Coeffs: PInt16): Integer;
+var
+  n, v: Integer;
+  p: PByte;
+  tab: PByte;
+  bit1, bit0, cat: Integer;
+  // 将结构体字段缓存到局部变量，促使编译器将其分配到 CPU 寄存器
+  brVal: UInt64;
+  brRange: UInt32;
+  brBits: Integer;
+  brBuf, brBufEnd: PByte;
+  split, value: UInt32;
+  mask: Integer;
+  prob: Integer;
+begin
+  n := First;
+  p := PByte(BandsPtr[n]) + StartCtx * 11;
+
+  // 一次性加载解码器状态到局部变量
+  brVal    := BR.Val;
+  brRange  := BR.Range;
+  brBits   := BR.Bits;
+  brBuf    := BR.Buf;
+  brBufEnd := BR.BufEnd;
+
+  while n < 16 do
+  begin
+    // ================= 1. 检查 p[0] (EOB 结束标记) =================
+    if brBits < 0 then
+    begin
+      if brBuf < brBufEnd then
+      begin
+        brVal := (brVal shl 8) or brBuf^;
+        Inc(brBuf);
+      end else
+      begin
+        BR.Eof := True;
+        brVal := brVal shl 8;
+      end;
+      Inc(brBits, 8);
+    end;
+    split := (brRange * UInt32(p[0])) shr 8;
+    if (brVal shr brBits) > split then
+    begin
+      Dec(brRange, split + 1);
+      Dec(brVal, UInt64(split + 1) shl brBits);
+      while brRange < 127 do
+      begin
+        brRange := brRange * 2 + 1;
+        Dec(brBits);
+        if brBits < 0 then
+        begin
+          if brBuf < brBufEnd then begin brVal := (brVal shl 8) or brBuf^; Inc(brBuf); end
+          else begin BR.Eof := True; brVal := brVal shl 8; end;
+          Inc(brBits, 8);
+        end;
+      end;
+    end else
+    begin
+      brRange := split;
+      while brRange < 127 do
+      begin
+        brRange := brRange * 2 + 1;
+        Dec(brBits);
+        if brBits < 0 then
+        begin
+          if brBuf < brBufEnd then begin brVal := (brVal shl 8) or brBuf^; Inc(brBuf); end
+          else begin BR.Eof := True; brVal := brVal shl 8; end;
+          Inc(brBits, 8);
+        end;
+      end;
+      // 命中 EOB：写回状态并直接退出
+      BR.Val := brVal; BR.Range := brRange; BR.Bits := brBits; BR.Buf := brBuf;
+      Result := n;
+      Exit;
+    end;
+
+    // ================= 2. 零游程循环: while GetBit(p[1]) = 0 =================
+    while True do
+    begin
+      if brBits < 0 then
+      begin
+        if brBuf < brBufEnd then begin brVal := (brVal shl 8) or brBuf^; Inc(brBuf); end
+        else begin BR.Eof := True; brVal := brVal shl 8; end;
+        Inc(brBits, 8);
+      end;
+      split := (brRange * UInt32(p[1])) shr 8;
+      if (brVal shr brBits) > split then
+      begin
+        Dec(brRange, split + 1);
+        Dec(brVal, UInt64(split + 1) shl brBits);
+        while brRange < 127 do
+        begin
+          brRange := brRange * 2 + 1;
+          Dec(brBits);
+          if brBits < 0 then
+          begin
+            if brBuf < brBufEnd then begin brVal := (brVal shl 8) or brBuf^; Inc(brBuf); end
+            else begin BR.Eof := True; brVal := brVal shl 8; end;
+            Inc(brBits, 8);
+          end;
+        end;
+        Break; // 遇到非零系数
+      end else
+      begin
+        brRange := split;
+        while brRange < 127 do
+        begin
+          brRange := brRange * 2 + 1;
+          Dec(brBits);
+          if brBits < 0 then
+          begin
+            if brBuf < brBufEnd then begin brVal := (brVal shl 8) or brBuf^; Inc(brBuf); end
+            else begin BR.Eof := True; brVal := brVal shl 8; end;
+            Inc(brBits, 8);
+          end;
+        end;
+        Inc(n);
+        if n = 16 then
+        begin
+          BR.Val := brVal; BR.Range := brRange; BR.Bits := brBits; BR.Buf := brBuf;
+          Result := 16;
+          Exit;
+        end;
+        p := PByte(BandsPtr[n]); // Context 重置为 0
+      end;
+    end;
+
+    // ================= 3. 解码系数绝对值: 检查 p[2] =================
+    if brBits < 0 then
+    begin
+      if brBuf < brBufEnd then begin brVal := (brVal shl 8) or brBuf^; Inc(brBuf); end
+      else begin BR.Eof := True; brVal := brVal shl 8; end;
+      Inc(brBits, 8);
+    end;
+    split := (brRange * UInt32(p[2])) shr 8;
+    if (brVal shr brBits) > split then
+    begin
+      Dec(brRange, split + 1);
+      Dec(brVal, UInt64(split + 1) shl brBits);
+      while brRange < 127 do
+      begin
+        brRange := brRange * 2 + 1;
+        Dec(brBits);
+        if brBits < 0 then
+        begin
+          if brBuf < brBufEnd then begin brVal := (brVal shl 8) or brBuf^; Inc(brBuf); end
+          else begin BR.Eof := True; brVal := brVal shl 8; end;
+          Inc(brBits, 8);
+        end;
+      end;
+
+      // 大系数分支 (v > 1)：同步回写局部状态后调用标准布尔读取（保证代码紧凑不爆缓存）
+      BR.Val := brVal; BR.Range := brRange; BR.Bits := brBits; BR.Buf := brBuf;
+      if VP8RdGetBit(BR, p[3]) = 0 then
+      begin
+        if VP8RdGetBit(BR, p[4]) = 0 then
+          v := 2
+        else
+          v := 3 + VP8RdGetBit(BR, p[5]);
+      end else if VP8RdGetBit(BR, p[6]) = 0 then
+      begin
+        if VP8RdGetBit(BR, p[7]) = 0 then
+          v := 5 + VP8RdGetBit(BR, 159)
+        else
+        begin
+          v := 7 + 2 * VP8RdGetBit(BR, 165);
+          v := v + VP8RdGetBit(BR, 145);
+        end;
+      end else
+      begin
+        bit1 := VP8RdGetBit(BR, p[8]);
+        bit0 := VP8RdGetBit(BR, p[9 + bit1]);
+        cat  := 2 * bit1 + bit0;
+        case cat of
+          0: tab := @kCat3[0];
+          1: tab := @kCat4[0];
+          2: tab := @kCat5[0];
+          else tab := @kCat6[0];
+        end;
+        v := 0;
+        while tab^ <> 0 do
+        begin
+          v := v * 2 + VP8RdGetBit(BR, tab^);
+          Inc(tab);
+        end;
+        v := v + 3 + (8 shl cat);
+      end;
+      // 重新加载大系数解码后的最新状态
+      brVal := BR.Val; brRange := BR.Range; brBits := BR.Bits; brBuf := BR.Buf;
+      p := PByte(BandsPtr[n + 1]) + 22; // 下一位置 Context = 2
+    end else
+    begin
+      // v = 1 高频快速通道
+      brRange := split;
+      while brRange < 127 do
+      begin
+        brRange := brRange * 2 + 1;
+        Dec(brBits);
+        if brBits < 0 then
+        begin
+          if brBuf < brBufEnd then begin brVal := (brVal shl 8) or brBuf^; Inc(brBuf); end
+          else begin BR.Eof := True; brVal := brVal shl 8; end;
+          Inc(brBits, 8);
+        end;
+      end;
+      v := 1;
+      p := PByte(BandsPtr[n + 1]) + 11; // 下一位置 Context = 1
+    end;
+
+    // ================= 4. 完整还原 VP8RdGetSigned 符号位解码 =================
+    if brBits < 0 then
+    begin
+      if brBuf < brBufEnd then begin brVal := (brVal shl 8) or brBuf^; Inc(brBuf); end
+      else begin BR.Eof := True; brVal := brVal shl 8; end;
+      Inc(brBits, 8);
+    end;
+    prob  := brBits; // 借用 prob 变量保存原始 pos
+    split := brRange shr 1;
+    value := UInt32(brVal shr prob);
+    mask  := SarI(Integer(split) - Integer(value), 31);
+    brBits := prob - 1;
+    Inc(brRange, UInt32(mask)); // 之前遗漏的关键状态更新行！
+    brRange := brRange or 1;
+    Dec(brVal, UInt64((split + 1) and UInt32(mask)) shl prob);
+    v := (v xor mask) - mask;
+
+    // ================= 5. 反量化写入 Zigzag 位置 =================
+    if n = 0 then
+      Coeffs[0] := Int16(v * Dq0)
+    else
+      Coeffs[kZigzag[n]] := Int16(v * Dq1);
+
+    Inc(n);
+  end;
+
+  // 循环正常结束，写回最终状态
+  BR.Val := brVal; BR.Range := brRange; BR.Bits := brBits; BR.Buf := brBuf;
+  Result := n;
+end;
+{$ENDIF}
+{$ENDIF}
+{$ENDIF}
 // Forward declaration needed: VP8TransformWHT is defined in the IDCT section below
 procedure VP8TransformWHT(DC: PInt16; Out16: PInt16); forward;
 
@@ -1366,6 +2643,351 @@ end;
 // 4x4 IDCT: C[16] coefficients (PInt16), adds to Pred, stores to Dst.
 // Dst and Pred may be the same pointer (in-place add).
 procedure VP8TransformOne(C: PInt16; Pred: PByte; Dst: PByte; Bps: Integer);
+{$IFDEF CPUX64}
+asm
+  // Win64 ABI 参数传递规则:
+  // RCX = C (PInt16)
+  // RDX = Pred (PByte)
+  // R8  = Dst (PByte)
+  // R9D = Bps (Integer)
+  .NOFRAME
+
+  movsxd  r9, r9d                 // 将 32 位 Bps 符号扩展至 64 位以便地址计算
+
+  // 加载 4x4 的 16 个 Int16 系数到 xmm0..xmm3 (每行 4 个 Int16 = 64 位)
+  movq    xmm0, qword ptr [rcx]
+  movq    xmm1, qword ptr [rcx + 8]
+  movq    xmm2, qword ptr [rcx + 16]
+  movq    xmm3, qword ptr [rcx + 24]
+
+  // 构造常量向量:
+  // k1 = 20091 ($4E7B), k2 = 35468 ($8A8C)
+  // 利用 pmulhw 技巧: (x * 35468) >> 16 == ((x * (35468 - 65536)) >> 16) + x = pmulhw(x, -30068) + x
+  mov     eax, $4E7B4E7B          // 20091
+  movd    xmm6, eax
+  pshufd  xmm6, xmm6, 0           // xmm6 = [20091, 20091, 20091, 20091, ...]
+
+  mov     eax, $8A8C8A8C          // -30068 (即 35468 的 16 位有符号补码)
+  movd    xmm7, eax
+  pshufd  xmm7, xmm7, 0           // xmm7 = [-30068, -30068, ...]
+
+  // ================= 1. 垂直变换 (Vertical Pass) =================
+  // a = C0 + C8;  b = C0 - C8
+  movdqa  xmm4, xmm0
+  paddw   xmm0, xmm2              // xmm0 = a
+  psubw   xmm4, xmm2              // xmm4 = b
+
+  // 计算 c2 = ((C4 * 35468) >> 16) - (((C12 * 20091) >> 16) + C12)
+  movdqa  xmm2, xmm1
+  pmulhw  xmm2, xmm7
+  paddw   xmm2, xmm1              // xmm2 = (C4 * 35468) >> 16
+
+  movdqa  xmm5, xmm3
+  pmulhw  xmm5, xmm6
+  paddw   xmm5, xmm3              // xmm5 = ((C12 * 20091) >> 16) + C12
+  psubw   xmm2, xmm5              // xmm2 = c2
+
+  // 计算 d2 = (((C4 * 20091) >> 16) + C4) + ((C12 * 35468) >> 16)
+  movdqa  xmm5, xmm1
+  pmulhw  xmm5, xmm6
+  paddw   xmm5, xmm1              // xmm5 = ((C4 * 20091) >> 16) + C4
+
+  movdqa  xmm1, xmm3
+  pmulhw  xmm1, xmm7
+  paddw   xmm1, xmm3              // xmm1 = (C12 * 35468) >> 16
+  paddw   xmm5, xmm1              // xmm5 = d2
+
+  // 蝶形组合: tmp0 = a + d2, tmp1 = b + c2, tmp2 = b - c2, tmp3 = a - d2
+  movdqa  xmm1, xmm4
+  paddw   xmm1, xmm2              // xmm1 = tmp1 (row 1)
+  psubw   xmm4, xmm2              // xmm4 = tmp2 (row 2)
+  movdqa  xmm2, xmm4              // 调整寄存器顺序: xmm1=row1, xmm2=row2
+
+  movdqa  xmm3, xmm0
+  psubw   xmm3, xmm5              // xmm3 = tmp3 (row 3)
+  paddw   xmm0, xmm5              // xmm0 = tmp0 (row 0)
+
+  // ================= 2. 4x4 矩阵转置 =================
+  // 将 xmm0..xmm3 的低 64 位 (4x4 Int16) 原地转置为列向量
+  punpcklwd xmm0, xmm1            // [t00, t10, t01, t11, t02, t12, t03, t13]
+  punpcklwd xmm2, xmm3            // [t20, t30, t21, t31, t22, t32, t23, t33]
+  movdqa  xmm1, xmm0
+  punpckldq xmm0, xmm2            // col0 (低64位), col1 (高64位)
+  punpckhdq xmm1, xmm2            // col2 (低64位), col3 (高64位)
+
+  // 巧妙利用 128 位寄存器并行计算:
+  // 高 64 位与低 64 位同时进行水平蝶形运算，减少一半的指令数!
+  // xmm0 = [col0 | col1], xmm1 = [col2 | col3]
+  movdqa  xmm2, xmm0
+  punpcklqdq xmm0, xmm1           // xmm0 = [col0 | col2]
+  punpckhqdq xmm2, xmm1           // xmm2 = [col1 | col3]
+
+  // ================= 3. 水平变换 (Horizontal Pass, 双列并行) =================
+  // a = col0 + col2;  b = col0 - col2  (在 xmm0 低 64 位)
+  // c2, d2 由 col1 和 col3 计算            (在 xmm2 中)
+  movdqa  xmm1, xmm0
+  psrldq  xmm1, 8                 // xmm1 低64位 = col2
+  movdqa  xmm4, xmm0
+  paddw   xmm0, xmm1              // xmm0 低64位 = a
+  psubw   xmm4, xmm1              // xmm4 低64位 = b
+
+  movdqa  xmm3, xmm2
+  psrldq  xmm3, 8                 // xmm3 低64位 = col3
+
+  // c2 = ((col1 * 35468) >> 16) - (((col3 * 20091) >> 16) + col3)
+  movdqa  xmm1, xmm2
+  pmulhw  xmm1, xmm7
+  paddw   xmm1, xmm2
+
+  movdqa  xmm5, xmm3
+  pmulhw  xmm5, xmm6
+  paddw   xmm5, xmm3
+  psubw   xmm1, xmm5              // xmm1 低64位 = c2
+
+  // d2 = (((col1 * 20091) >> 16) + col1) + ((col3 * 35468) >> 16)
+  movdqa  xmm5, xmm2
+  pmulhw  xmm5, xmm6
+  paddw   xmm5, xmm2
+
+  pmulhw  xmm3, xmm7
+  paddw   xmm3, xmm2              // 注意此处利用原 col3 值，需先保存 col3
+  // 修正: 上一行 xmm2 已被覆盖，重新整理 col3 寄存器
+  movdqa  xmm3, xmm2
+  psrldq  xmm3, 8
+  movdqa  xmm2, xmm3
+  pmulhw  xmm2, xmm7
+  paddw   xmm2, xmm3
+  paddw   xmm5, xmm2              // xmm5 低64位 = d2
+
+  // 计算最终残差并右移 3 位: (val + 4) >> 3
+  mov     eax, $00040004
+  movd    xmm6, eax
+  pshufd  xmm6, xmm6, 0           // xmm6 = [4, 4, 4, 4, ...]
+
+  movdqa  xmm2, xmm4
+  paddw   xmm2, xmm1              // res_col1
+  psubw   xmm4, xmm1              // res_col2
+
+  movdqa  xmm3, xmm0
+  psubw   xmm3, xmm5              // res_col3
+  paddw   xmm0, xmm5              // res_col0
+
+  // 打包 4 列结果至 xmm0 (8个Int16) 和 xmm4 (8个Int16)
+  punpcklqdq xmm0, xmm2           // xmm0 = [res_col0 | res_col1]
+  punpcklqdq xmm4, xmm3           // xmm4 = [res_col2 | res_col3]
+
+  paddw   xmm0, xmm6              // + 4
+  paddw   xmm4, xmm6              // + 4
+  psraw   xmm0, 3                 // 算术右移 3 位 (等价于 SarI(..., 3))
+  psraw   xmm4, 3
+
+  // 再次转置回按行排列的 4x4 残差矩阵:
+  // 当前 xmm0=[col0|col1], xmm4=[col2|col3]
+  movdqa  xmm1, xmm0
+  psrldq  xmm1, 8                 // col1
+  movdqa  xmm2, xmm4              // col2
+  movdqa  xmm3, xmm4
+  psrldq  xmm3, 8                 // col3
+
+  punpcklwd xmm0, xmm1
+  punpcklwd xmm2, xmm3
+  movdqa  xmm1, xmm0
+  punpckldq xmm0, xmm2            // xmm0 = [Row0 (4xInt16) | Row1 (4xInt16)]
+  punpckhdq xmm1, xmm2            // xmm1 = [Row2 (4xInt16) | Row3 (4xInt16)]
+
+  // ================= 4. 加载预测像素、相加并饱和截断写回 =================
+  pxor    xmm7, xmm7              // 清零寄存器用于 Byte -> Word 无符号扩展
+
+  // 读取 Pred 的 4 行 (每行 4 字节)
+  movd    xmm2, dword ptr [rdx]           // Pred Row 0
+  movd    xmm3, dword ptr [rdx + r9]      // Pred Row 1
+  lea     rax, [rdx + r9 * 2]
+  movd    xmm4, dword ptr [rax]           // Pred Row 2
+  movd    xmm5, dword ptr [rax + r9]      // Pred Row 3
+
+  // 拼接并扩展为 16 位有符号整数: [Row0 | Row1] 和 [Row2 | Row3]
+  punpckldq xmm2, xmm3
+  punpckldq xmm4, xmm5
+  punpcklbw xmm2, xmm7            // xmm2 = Pred Row0 & Row1 (8xInt16)
+  punpcklbw xmm4, xmm7            // xmm4 = Pred Row2 & Row3 (8xInt16)
+
+  // 预测值 + IDCT 残差
+  paddw   xmm0, xmm2              // Final Row0 & Row1 (8xInt16)
+  paddw   xmm1, xmm4              // Final Row2 & Row3 (8xInt16)
+
+  // 无符号饱和打包 (自动将 <0 截断为 0，>255 截断为 255，完全替代 Clip8b)
+  packuswb xmm0, xmm1             // xmm0 包含全部 16 个最终像素字节 [R0|R1|R2|R3]
+
+  // 写回 Dst 的 4 行
+  movd    dword ptr [r8], xmm0
+  psrldq  xmm0, 4
+  movd    dword ptr [r8 + r9], xmm0
+  lea     rax, [r8 + r9 * 2]
+  psrldq  xmm0, 4
+  movd    dword ptr [rax], xmm0
+  psrldq  xmm0, 4
+  movd    dword ptr [rax + r9], xmm0
+end;
+{$ELSE}
+ {$IFDEF X86SSE2}
+ asm
+    // Win32 Delphi register 调用约定:
+    // EAX = C (PInt16)
+    // EDX = Pred (PByte)
+    // ECX = Dst (PByte)
+    // Bps = 编译器自动映射到 [ebp + 8]
+
+    // 加载 4x4 的 16 个 Int16 系数到 xmm0..xmm3
+    movq      xmm0, qword ptr [eax]
+    movq      xmm1, qword ptr [eax + 8]
+    movq      xmm2, qword ptr [eax + 16]
+    movq      xmm3, qword ptr [eax + 24]
+
+    // 常量向量: k1 = 20091 ($4E7B), k2 = -30068 ($8A8C)
+    mov       eax, $4E7B4E7B
+    movd      xmm6, eax
+    pshufd    xmm6, xmm6, 0
+
+    mov       eax, $8A8C8A8C
+    movd      xmm7, eax
+    pshufd    xmm7, xmm7, 0
+
+    // ================= 1. 垂直变换 (Vertical Pass) =================
+    movdqa    xmm4, xmm0
+    paddw     xmm0, xmm2                // a
+    psubw     xmm4, xmm2                // b
+
+    movdqa    xmm2, xmm1
+    pmulhw    xmm2, xmm7
+    paddw     xmm2, xmm1
+
+    movdqa    xmm5, xmm3
+    pmulhw    xmm5, xmm6
+    paddw     xmm5, xmm3
+    psubw     xmm2, xmm5                // c2
+
+    movdqa    xmm5, xmm1
+    pmulhw    xmm5, xmm6
+    paddw     xmm5, xmm1
+
+    movdqa    xmm1, xmm3
+    pmulhw    xmm1, xmm7
+    paddw     xmm1, xmm3
+    paddw     xmm5, xmm1                // d2
+
+    movdqa    xmm1, xmm4
+    paddw     xmm1, xmm2                // row 1
+    psubw     xmm4, xmm2                // row 2
+    movdqa    xmm2, xmm4
+
+    movdqa    xmm3, xmm0
+    psubw     xmm3, xmm5                // row 3
+    paddw     xmm0, xmm5                // row 0
+
+    // ================= 2. 4x4 矩阵转置 =================
+    punpcklwd xmm0, xmm1
+    punpcklwd xmm2, xmm3
+    movdqa    xmm1, xmm0
+    punpckldq xmm0, xmm2                // [col0 | col1]
+    punpckhdq xmm1, xmm2                // [col2 | col3]
+
+    movdqa    xmm2, xmm0
+    punpcklqdq xmm0, xmm1               // [col0 | col2]
+    punpckhqdq xmm2, xmm1               // [col1 | col3]
+
+    // ================= 3. 水平变换 (Horizontal Pass) =================
+    movdqa    xmm1, xmm0
+    psrldq    xmm1, 8                   // col2
+    movdqa    xmm4, xmm0
+    paddw     xmm0, xmm1                // a
+    psubw     xmm4, xmm1                // b
+
+    movdqa    xmm3, xmm2
+    psrldq    xmm3, 8                   // col3
+
+    movdqa    xmm1, xmm2
+    pmulhw    xmm1, xmm7
+    paddw     xmm1, xmm2
+
+    movdqa    xmm5, xmm3
+    pmulhw    xmm5, xmm6
+    paddw     xmm5, xmm3
+    psubw     xmm1, xmm5                // c2
+
+    movdqa    xmm5, xmm2
+    pmulhw    xmm5, xmm6
+    paddw     xmm5, xmm2
+
+    movdqa    xmm2, xmm3
+    pmulhw    xmm2, xmm7
+    paddw     xmm2, xmm3
+    paddw     xmm5, xmm2                // d2
+
+    mov       eax, $00040004
+    movd      xmm6, eax
+    pshufd    xmm6, xmm6, 0
+
+    movdqa    xmm2, xmm4
+    paddw     xmm2, xmm1                // res_col1
+    psubw     xmm4, xmm1                // res_col2
+
+    movdqa    xmm3, xmm0
+    psubw     xmm3, xmm5                // res_col3
+    paddw     xmm0, xmm5                // res_col0
+
+    punpcklqdq xmm0, xmm2               // [res_col0 | res_col1]
+    punpcklqdq xmm4, xmm3               // [res_col2 | res_col3]
+
+    paddw     xmm0, xmm6
+    paddw     xmm4, xmm6
+    psraw     xmm0, 3
+    psraw     xmm4, 3
+
+    // 转置回行排列
+    movdqa    xmm1, xmm0
+    psrldq    xmm1, 8
+    movdqa    xmm2, xmm4
+    movdqa    xmm3, xmm4
+    psrldq    xmm3, 8
+
+    punpcklwd xmm0, xmm1
+    punpcklwd xmm2, xmm3
+    movdqa    xmm1, xmm0
+    punpckldq xmm0, xmm2                // [Row0 | Row1]
+    punpckhdq xmm1, xmm2                // [Row2 | Row3]
+
+    // ================= 4. 加预测值、饱和截断并写出 =================
+    // 直接引用符号名 Bps，由编译器精准解析为 [ebp + 8]，彻底避免栈偏移错误
+    mov       eax, Bps
+    pxor      xmm7, xmm7
+
+    movd      xmm2, dword ptr [edx]           // Pred Row 0
+    movd      xmm3, dword ptr [edx + eax]     // Pred Row 1
+    add       edx, eax
+    add       edx, eax                        // edx 指向 Pred Row 2
+    movd      xmm4, dword ptr [edx]           // Pred Row 2
+    movd      xmm5, dword ptr [edx + eax]     // Pred Row 3
+
+    punpckldq xmm2, xmm3
+    punpckldq xmm4, xmm5
+    punpcklbw xmm2, xmm7
+    punpcklbw xmm4, xmm7
+
+    paddw     xmm0, xmm2
+    paddw     xmm1, xmm4
+    packuswb  xmm0, xmm1
+
+    movd      dword ptr [ecx], xmm0           // Dst Row 0
+    psrldq    xmm0, 4
+    movd      dword ptr [ecx + eax], xmm0     // Dst Row 1
+    add       ecx, eax
+    add       ecx, eax                        // ecx 指向 Dst Row 2
+    psrldq    xmm0, 4
+    movd      dword ptr [ecx], xmm0           // Dst Row 2
+    psrldq    xmm0, 4
+    movd      dword ptr [ecx + eax], xmm0     // Dst Row 3
+  end;
+  {$ELSE}
 var
   tmp: array[0..3,0..3] of Integer;
   i: Integer;
@@ -1405,9 +3027,231 @@ begin
     (Dst + i * Bps + 3)^ := Clip8b(Integer((Pred + i * Bps + 3)^) + a3);
   end;
 end;
+  {$ENDIF}
+{$ENDIF}
 
 // WHT transform: 16 DC coefficients (PInt16 DC) → 16 DCs (PInt16 Out16)
+{procedure VP8TransformWHT(DC: PInt16; Out16: PInt16);
+var
+  tmp: array[0..15] of Integer;
+  i, a0, a1, a2, a3: Integer;
+begin
+  for i := 0 to 3 do
+  begin
+    a0 := DC[0+i] + DC[12+i];
+    a1 := DC[4+i] + DC[ 8+i];
+    a2 := DC[4+i] - DC[ 8+i];
+    a3 := DC[0+i] - DC[12+i];
+    tmp[0+i]  := a0 + a1;
+    tmp[8+i]  := a0 - a1;
+    tmp[4+i]  := a3 + a2;
+    tmp[12+i] := a3 - a2;
+  end;
+  for i := 0 to 3 do
+  begin
+    a0 := tmp[0 + i*4] + tmp[3 + i*4];
+    a1 := tmp[1 + i*4] + tmp[2 + i*4];
+    a2 := tmp[1 + i*4] - tmp[2 + i*4];
+    a3 := tmp[0 + i*4] - tmp[3 + i*4];
+    Out16[0 + i*4] := Int16(SarI(a0 + a1 + 3, 3));
+    Out16[1 + i*4] := Int16(SarI(a3 + a2 + 3, 3));
+    Out16[2 + i*4] := Int16(SarI(a0 - a1 + 3, 3));
+    Out16[3 + i*4] := Int16(SarI(a3 - a2 + 3, 3));
+  end;
+end;           }
+
+// WHT transform: 16 DC coefficients (PInt16 DC) -> 16 DCs (PInt16 Out16)
 procedure VP8TransformWHT(DC: PInt16; Out16: PInt16);
+{$IFDEF CPUX64}
+asm
+  .NOFRAME
+  // Win64 ABI:
+  // RCX = DC (PInt16, 16个Int16 = 32字节)
+  // RDX = Out16 (PInt16, 16个Int16 = 32字节)
+
+  // 1. 加载 4 行系数 (每行 4 个 Int16 = 64 位) 到 xmm0..xmm3 的低 64 位
+  movq      xmm0, qword ptr [rcx]       // Row 0: DC[0..3]
+  movq      xmm1, qword ptr [rcx + 8]   // Row 1: DC[4..7]
+  movq      xmm2, qword ptr [rcx + 16]  // Row 2: DC[8..11]
+  movq      xmm3, qword ptr [rcx + 24]  // Row 3: DC[12..15]
+
+  // 2. 垂直变换 (Vertical Pass)
+  // a0 = Row0 + Row3;  a3 = Row0 - Row3
+  // a1 = Row1 + Row2;  a2 = Row1 - Row2
+  movdqa    xmm4, xmm0
+  paddw     xmm0, xmm3                  // xmm0 = a0
+  psubw     xmm4, xmm3                  // xmm4 = a3
+
+  movdqa    xmm5, xmm1
+  paddw     xmm1, xmm2                  // xmm1 = a1
+  psubw     xmm5, xmm2                  // xmm5 = a2
+
+  // tmp[0] = a0 + a1;  tmp[8]  = a0 - a1
+  // tmp[4] = a3 + a2;  tmp[12] = a3 - a2
+  movdqa    xmm2, xmm0
+  psubw     xmm2, xmm1                  // xmm2 = tmp[8..11] (Row 2)
+  paddw     xmm0, xmm1                  // xmm0 = tmp[0..3]  (Row 0)
+
+  movdqa    xmm3, xmm4
+  psubw     xmm3, xmm5                  // xmm3 = tmp[12..15](Row 3)
+  paddw     xmm4, xmm5                  // xmm4 = tmp[4..7]  (Row 1)
+  movdqa    xmm1, xmm4                  // 整理顺序: xmm0=R0, xmm1=R1, xmm2=R2, xmm3=R3
+
+  // 3. 4x4 矩阵原地转置 (Rows -> Columns)
+  punpcklwd xmm0, xmm1                  // [t00, t10, t01, t11, t02, t12, t03, t13]
+  punpcklwd xmm2, xmm3                  // [t20, t30, t21, t31, t22, t32, t23, t33]
+  movdqa    xmm1, xmm0
+  punpckldq xmm0, xmm2                  // xmm0 低64位 = Col 0, 高64位 = Col 1
+  punpckhdq xmm1, xmm2                  // xmm1 低64位 = Col 2, 高64位 = Col 3
+
+  // 拆分 4 列到 xmm0..xmm3 的低 64 位
+  movdqa    xmm2, xmm1                  // xmm2 低64位 = Col 2
+  movdqa    xmm3, xmm1
+  psrldq    xmm3, 8                     // xmm3 低64位 = Col 3
+  movdqa    xmm1, xmm0
+  psrldq    xmm1, 8                     // xmm1 低64位 = Col 1
+
+  // 4. 水平变换 (Horizontal Pass)
+  // a0 = Col0 + Col3;  a3 = Col0 - Col3
+  // a1 = Col1 + Col2;  a2 = Col1 - Col2
+  movdqa    xmm4, xmm0
+  paddw     xmm0, xmm3                  // xmm0 = a0
+  psubw     xmm4, xmm3                  // xmm4 = a3
+
+  movdqa    xmm5, xmm1
+  paddw     xmm1, xmm2                  // xmm1 = a1
+  psubw     xmm5, xmm2                  // xmm5 = a2
+
+  // OutCol0 = a0 + a1;  OutCol1 = a3 + a2
+  // OutCol2 = a0 - a1;  OutCol3 = a3 - a2
+  movdqa    xmm2, xmm0
+  psubw     xmm2, xmm1                  // OutCol2
+  paddw     xmm0, xmm1                  // OutCol0
+
+  movdqa    xmm3, xmm4
+  psubw     xmm3, xmm5                  // OutCol3
+  paddw     xmm4, xmm5                  // OutCol1
+
+  // 合并为 2 个 128 位向量以便并行舍入与移位:
+  // xmm0 = [OutCol0 | OutCol1], xmm4 = [OutCol2 | OutCol3]
+  punpcklqdq xmm0, xmm4
+  punpcklqdq xmm2, xmm3
+
+  // 5. 加 3 并算术右移 3 位: SarI(val + 3, 3)
+  mov       eax, $00030003
+  movd      xmm5, eax
+  pshufd    xmm5, xmm5, 0               // xmm5 = 8x Int16(3)
+
+  paddw     xmm0, xmm5
+  paddw     xmm2, xmm5
+  psraw     xmm0, 3                     // xmm0 = [OutCol0 | OutCol1] (最终值)
+  psraw     xmm2, 3                     // xmm2 = [OutCol2 | OutCol3] (最终值)
+
+  // 6. 再次转置回按行排列的 4x4 矩阵并写出
+  movdqa    xmm1, xmm0
+  psrldq    xmm1, 8                     // OutCol1
+  movdqa    xmm3, xmm2
+  psrldq    xmm3, 8                     // OutCol3
+
+  punpcklwd xmm0, xmm1                  // [r0c0, r0c1, r1c0, r1c1, r2c0, r2c1, r3c0, r3c1]
+  punpcklwd xmm2, xmm3                  // [r0c2, r0c3, r1c2, r1c3, r2c2, r2c3, r3c2, r3c3]
+  movdqa    xmm1, xmm0
+  punpckldq xmm0, xmm2                  // xmm0 = [Row 0 (4xInt16) | Row 1 (4xInt16)]
+  punpckhdq xmm1, xmm2                  // xmm1 = [Row 2 (4xInt16) | Row 3 (4xInt16)]
+
+  // 一次性非对齐写入 32 字节结果 (支持 DC 与 Out16 相同指针原地覆盖)
+  movdqu    oword ptr [rdx], xmm0
+  movdqu    oword ptr [rdx + 16], xmm1
+end;
+{$ELSE}
+ {$IFDEF notfastX86SSE2}
+  asm
+    // Win32 Delphi register 调用约定:
+    // EAX = DC (PInt16)
+    // EDX = Out16 (PInt16)
+
+    movq      xmm0, qword ptr [eax]       // Row 0: DC[0..3]
+    movq      xmm1, qword ptr [eax + 8]   // Row 1: DC[4..7]
+    movq      xmm2, qword ptr [eax + 16]  // Row 2: DC[8..11]
+    movq      xmm3, qword ptr [eax + 24]  // Row 3: DC[12..15]
+
+    // 垂直变换 (Vertical Pass)
+    movdqa    xmm4, xmm0
+    paddw     xmm0, xmm3                  // a0
+    psubw     xmm4, xmm3                  // a3
+
+    movdqa    xmm5, xmm1
+    paddw     xmm1, xmm2                  // a1
+    psubw     xmm5, xmm2                  // a2
+
+    movdqa    xmm2, xmm0
+    psubw     xmm2, xmm1                  // tmp[8..11] (Row 2)
+    paddw     xmm0, xmm1                  // tmp[0..3]  (Row 0)
+
+    movdqa    xmm3, xmm4
+    psubw     xmm3, xmm5                  // tmp[12..15](Row 3)
+    paddw     xmm4, xmm5                  // tmp[4..7]  (Row 1)
+    movdqa    xmm1, xmm4
+
+    // 4x4 矩阵原地转置
+    punpcklwd xmm0, xmm1
+    punpcklwd xmm2, xmm3
+    movdqa    xmm1, xmm0
+    punpckldq xmm0, xmm2                  // Low=Col 0, High=Col 1
+    punpckhdq xmm1, xmm2                  // Low=Col 2, High=Col 3
+
+    movdqa    xmm2, xmm1
+    movdqa    xmm3, xmm1
+    psrldq    xmm3, 8                     // Col 3
+    movdqa    xmm1, xmm0
+    psrldq    xmm1, 8                     // Col 1
+
+    // 水平变换 (Horizontal Pass)
+    movdqa    xmm4, xmm0
+    paddw     xmm0, xmm3                  // a0
+    psubw     xmm4, xmm3                  // a3
+
+    movdqa    xmm5, xmm1
+    paddw     xmm1, xmm2                  // a1
+    psubw     xmm5, xmm2                  // a2
+
+    movdqa    xmm2, xmm0
+    psubw     xmm2, xmm1                  // OutCol2
+    paddw     xmm0, xmm1                  // OutCol0
+
+    movdqa    xmm3, xmm4
+    psubw     xmm3, xmm5                  // OutCol3
+    paddw     xmm4, xmm5                  // OutCol1
+
+    punpcklqdq xmm0, xmm4                 // [OutCol0 | OutCol1]
+    punpcklqdq xmm2, xmm3                 // [OutCol2 | OutCol3]
+
+    // 加 3 并算术右移 3 位: SarI(val + 3, 3)
+    mov       ecx, $00030003              // 使用 ECX，避免破坏目标地址 EDX
+    movd      xmm5, ecx
+    pshufd    xmm5, xmm5, 0
+
+    paddw     xmm0, xmm5
+    paddw     xmm2, xmm5
+    psraw     xmm0, 3
+    psraw     xmm2, 3
+
+    // 转置回行排列并写出
+    movdqa    xmm1, xmm0
+    psrldq    xmm1, 8
+    movdqa    xmm3, xmm2
+    psrldq    xmm3, 8
+
+    punpcklwd xmm0, xmm1
+    punpcklwd xmm2, xmm3
+    movdqa    xmm1, xmm0
+    punpckldq xmm0, xmm2
+    punpckhdq xmm1, xmm2
+
+    movdqu    oword ptr [edx], xmm0
+    movdqu    oword ptr [edx + 16], xmm1
+  end;
+  {$ELSE}
 var
   tmp: array[0..15] of Integer;
   i, a0, a1, a2, a3: Integer;
@@ -1435,6 +3279,9 @@ begin
     Out16[3 + i*4] := Int16(SarI(a3 - a2 + 3, 3));
   end;
 end;
+  {$ENDIF}
+{$ENDIF}
+
 
 // ============================================================
 // VP8 DSP: INTRA PREDICTION
@@ -2003,7 +3850,219 @@ begin
         and (Abs(q3-q2) <= it) and (Abs(q2-q1) <= it) and (Abs(q1-q0) <= it);
 end;
 
+
+{$IFDEF CPUX64}
+// =========================================================================
+// SSE2 辅助核心 1：16 像素并行 Simple 垂直边缘滤波 (等价于 FSimpleVFilter16)
+// Win64 ABI: p(RCX), stride(RDX), thresh(R8D)
+// =========================================================================
+procedure FSimpleVFilter16_SSE2(p: PByte; stride: NativeInt; thresh: Integer);
+asm
+  .NOFRAME
+
+  // 计算阈值向量 t2 = 2 * thresh + 1 (广播到 16 个字节)
+  lea       eax, [r8d * 2 + 1]
+  cmp       eax, 255
+  jle       @ThreshOk
+  mov       eax, 255
+@ThreshOk:
+  movd      xmm6, eax
+  punpcklbw xmm6, xmm6
+  punpcklwd xmm6, xmm6
+  pshufd    xmm6, xmm6, 0               // xmm6 = 16x Byte(t2)
+
+  // 计算 4 行内存地址: p[-2*stride], p[-stride], p[0], p[+stride]
+  mov       rax, rcx
+  sub       rax, rdx                    // rax = p - stride (p0)
+  mov       r9, rax
+  sub       r9, rdx                     // r9  = p - 2*stride (p1)
+
+  // 加载 4 行各 16 个像素
+  movdqu    xmm0, oword ptr [r9]        // xmm0 = p1
+  movdqu    xmm1, oword ptr [rax]       // xmm1 = p0
+  movdqu    xmm2, oword ptr [rcx]       // xmm2 = q0
+  movdqu    xmm3, oword ptr [rcx + rdx] // xmm3 = q1
+
+  // --- 1. 计算 NeedsFilter 掩码: (4 * |p0 - q0| + |p1 - q1|) <= t2 ---
+  // 无符号绝对值差 |p0 - q0|
+  movdqa    xmm4, xmm1
+  movdqa    xmm5, xmm2
+  psubusb   xmm4, xmm2
+  psubusb   xmm5, xmm1
+  por       xmm4, xmm5                  // xmm4 = |p0 - q0|
+
+  // 无符号绝对值差 |p1 - q1|
+  movdqa    xmm5, xmm0
+  movdqa    xmm7, xmm3
+  psubusb   xmm5, xmm3
+  psubusb   xmm7, xmm0
+  por       xmm5, xmm7                  // xmm5 = |p1 - q1|
+
+  // 饱和计算 4 * |p0 - q0| + |p1 - q1| (防 Byte 溢出)
+  paddusb   xmm4, xmm4                  // 2 * |p0 - q0|
+  paddusb   xmm4, xmm4                  // 4 * |p0 - q0|
+  paddusb   xmm4, xmm5                  // xmm4 = 4*|p0-q0| + |p1-q1|
+
+  // 生成掩码: 若 xmm4 <= t2，则 psubusb(xmm4, xmm6) == 0
+  psubusb   xmm4, xmm6
+  pxor      xmm7, xmm7
+  pcmpeqb   xmm4, xmm7                  // xmm4 = 掩码 ($FF 表示需要滤波, $00 表示跳过)
+
+  // 若 16 个像素全部不需要滤波，直接快速退出!
+  pmovmskb  r8d, xmm4
+  test      r8d, r8d
+  jz        @Done
+
+  // --- 2. 计算滤波增量 a = 3*(q0 - p0) + Sclip1(p1 - q1) ---
+  // 将 16 字节拆分为低 8 字节与高 8 字节的 Int16 进行精确有符号运算
+  mov       r8d, $00800080
+  movd      xmm5, r8d
+  pshufd    xmm5, xmm5, 0               // xmm5 = 8x Int16(128) 用于符号偏移
+
+  // 处理低 8 个像素 (Low 8)
+  pxor      xmm7, xmm7
+  movdqa    xmm0, xmm1                  // p0
+  movdqa    xmm2, xmm2                  // q0
+  punpcklbw xmm0, xmm7                  // p0_lo (Int16)
+  punpcklbw xmm2, xmm7                  // q0_lo (Int16)
+  psubw     xmm2, xmm0                  // q0 - p0
+
+  // 3 * (q0 - p0)
+  movdqa    xmm3, xmm2
+  paddw     xmm2, xmm2
+  paddw     xmm2, xmm3                  // xmm2 = 3*(q0 - p0)
+
+  // Sclip1(p1 - q1)
+  movdqu    xmm0, oword ptr [r9]        // p1
+  movdqu    xmm3, oword ptr [rcx + rdx] // q1
+  punpcklbw xmm0, xmm7
+  punpcklbw xmm3, xmm7
+  psubw     xmm0, xmm3                  // p1 - q1
+  // 限幅至 [-128..127]
+  packsswb  xmm0, xmm0                  // 饱和打包为 Int8 [-128..127]
+  punpcklbw xmm0, xmm0                  // 符号扩展回 Int16 (高字节补符号)
+  psraw     xmm0, 8                     // xmm0 = Sclip1(p1 - q1)
+
+  paddw     xmm2, xmm0                  // xmm2 = a_lo
+
+  // a1 = Sclip2((a + 4) >> 3), a2 = Sclip2((a + 3) >> 3)
+  mov       r8d, $00040004
+  movd      xmm0, r8d
+  pshufd    xmm0, xmm0, 0               // +4
+  mov       r8d, $00030003
+  movd      xmm3, r8d
+  pshufd    xmm3, xmm3, 0               // +3
+
+  movdqa    xmm5, xmm2
+  paddw     xmm5, xmm0
+  psraw     xmm5, 3                     // (a + 4) >> 3
+  paddw     xmm2, xmm3
+  psraw     xmm2, 3                     // (a + 3) >> 3
+
+  // 限幅 a1, a2 至 [-16..15]
+  mov       r8d, $000F000F              // +15
+  movd      xmm0, r8d
+  pshufd    xmm0, xmm0, 0
+  mov       r8d, $FFF0FFF0              // -16
+  movd      xmm3, r8d
+  pshufd    xmm3, xmm3, 0
+
+  pminsw    xmm5, xmm0
+  pmaxsw    xmm5, xmm3                  // xmm5 = a1_lo
+  pminsw    xmm2, xmm0
+  pmaxsw    xmm2, xmm3                  // xmm2 = a2_lo
+
+  // 处理高 8 个像素 (High 8)
+  movdqu    xmm0, oword ptr [rax]       // p0
+  movdqu    xmm1, oword ptr [rcx]       // q0
+  punpckhbw xmm0, xmm7                  // p0_hi
+  punpckhbw xmm1, xmm7                  // q0_hi
+  psubw     xmm1, xmm0
+  movdqa    xmm6, xmm1
+  paddw     xmm1, xmm1
+  paddw     xmm1, xmm6                  // 3*(q0 - p0)_hi
+
+  movdqu    xmm0, oword ptr [r9]        // p1
+  movdqu    xmm6, oword ptr [rcx + rdx] // q1
+  punpckhbw xmm0, xmm7
+  punpckhbw xmm6, xmm7
+  psubw     xmm0, xmm6
+  packsswb  xmm0, xmm0
+  punpcklbw xmm0, xmm0
+  psraw     xmm0, 8                     // Sclip1(p1 - q1)_hi
+  paddw     xmm1, xmm0                  // xmm1 = a_hi
+
+  mov       r8d, $00040004
+  movd      xmm0, r8d
+  pshufd    xmm0, xmm0, 0
+  mov       r8d, $00030003
+  movd      xmm6, r8d
+  pshufd    xmm6, xmm6, 0
+
+  movdqa    xmm3, xmm1
+  paddw     xmm3, xmm0
+  psraw     xmm3, 3                     // (a + 4) >> 3 _hi
+  paddw     xmm1, xmm6
+  psraw     xmm1, 3                     // (a + 3) >> 3 _hi
+
+  mov       r8d, $000F000F
+  movd      xmm0, r8d
+  pshufd    xmm0, xmm0, 0
+  mov       r8d, $FFF0FFF0
+  movd      xmm6, r8d
+  pshufd    xmm6, xmm6, 0
+
+  pminsw    xmm3, xmm0
+  pmaxsw    xmm3, xmm6                  // xmm3 = a1_hi
+  pminsw    xmm1, xmm0
+  pmaxsw    xmm1, xmm6                  // xmm1 = a2_hi
+
+  // --- 3. 应用掩码并更新 p0 = Clip1(p0 + a2), q0 = Clip1(q0 - a1) ---
+  // 将掩码 xmm4 扩展为低/高 8 个 Int16，与 a1/a2 相与（不需要滤波的位置增量归零）
+  movdqa    xmm0, xmm4
+  movdqa    xmm6, xmm4
+  punpcklbw xmm0, xmm0                  // mask_lo (Int16)
+  punpckhbw xmm6, xmm6                  // mask_hi (Int16)
+
+  pand      xmm2, xmm0                  // a2_lo & mask
+  pand      xmm1, xmm6                  // a2_hi & mask
+  pand      xmm5, xmm0                  // a1_lo & mask
+  pand      xmm3, xmm6                  // a1_hi & mask
+
+  // 加载原始 p0, q0 扩展为 Int16 并加减增量
+  movdqu    xmm0, oword ptr [rax]       // p0
+  movdqu    xmm6, oword ptr [rcx]       // q0
+
+  movdqa    xmm4, xmm0
+  punpcklbw xmm0, xmm7                  // p0_lo
+  punpckhbw xmm4, xmm7                  // p0_hi
+  paddw     xmm0, xmm2                  // p0_lo + a2_lo
+  paddw     xmm4, xmm1                  // p0_hi + a2_hi
+  packuswb  xmm0, xmm4                  // 自动饱和截断 [0..255] -> 16字节新 p0
+
+  movdqa    xmm4, xmm6
+  punpcklbw xmm6, xmm7                  // q0_lo
+  punpckhbw xmm4, xmm7                  // q0_hi
+  psubw     xmm6, xmm5                  // q0_lo - a1_lo
+  psubw     xmm4, xmm3                  // q0_hi - a1_hi
+  packuswb  xmm6, xmm4                  // 自动饱和截断 [0..255] -> 16字节新 q0
+
+  // 写回内存
+  movdqu    oword ptr [rax], xmm0
+  movdqu    oword ptr [rcx], xmm6
+
+@Done:
+end;
+{$ENDIF}
+
 // --- Simple filter (luma only) ---
+// --- 替换原有的 Simple 垂直滤波函数 ---
+{$IFDEF CPUX64}
+procedure FSimpleVFilter16(p: PByte; stride, thresh: Integer);
+begin
+  FSimpleVFilter16_SSE2(p, stride, thresh);
+end;
+{$ELSE}
 procedure FSimpleVFilter16(p: PByte; stride, thresh: Integer);
 var i, t2: Integer;
 begin
@@ -2011,6 +4070,8 @@ begin
   for i := 0 to 15 do
     if FNeedsFilter(p + i, stride, t2) then FDoFilter2(p + i, stride);
 end;
+{$ENDIF}
+
 procedure FSimpleHFilter16(p: PByte; stride, thresh: Integer);
 var i, t2: Integer;
 begin
@@ -2061,40 +4122,1032 @@ begin
   end;
 end;
 
+
+{$IFDEF test64SSE2}
+// =========================================================================
+// SSE2 核心：16 像素并行 Complex 垂直滤波 (DoFilter6 / DoFilter4 + DoFilter2)
+// Win64 ABI: p(RCX), stride(RDX), thresh(R8D), ithresh(R9D), hevt([RSP+40]), isInner([RSP+48])
+// =========================================================================
+procedure FVFilter16_Core_SSE2(p: PByte; stride: NativeInt;
+  thresh, ithresh, hevt: Integer; isInner: Boolean);
+asm
+  .NOFRAME
+
+  // 1. 广播阈值: t2 = 2*thresh + 1 -> xmm6; ithresh -> xmm7
+  lea       eax, [r8d * 2 + 1]
+  cmp       eax, 255
+  jle       @T2Ok
+  mov       eax, 255
+@T2Ok:
+  movd      xmm6, eax
+  punpcklbw xmm6, xmm6
+  punpcklwd xmm6, xmm6
+  pshufd    xmm6, xmm6, 0               // xmm6 = 16x Byte(t2)
+
+  movd      xmm7, r9d
+  punpcklbw xmm7, xmm7
+  punpcklwd xmm7, xmm7
+  pshufd    xmm7, xmm7, 0               // xmm7 = 16x Byte(ithresh)
+
+  // 计算行指针:
+  // r9  = p - 4*stride (p3)
+  // r10 = p - 3*stride (p2)
+  // r11 = p - 2*stride (p1)
+  // rax = p - 1*stride (p0)
+  mov       rax, rcx
+  sub       rax, rdx                    // p0
+  mov       r11, rax
+  sub       r11, rdx                    // p1
+  mov       r10, r11
+  sub       r10, rdx                    // p2
+  mov       r9,  r10
+  sub       r9,  rdx                    // p3
+
+  // --- 2. 计算 NeedsFilter2 掩码 ---
+  // 条件 A: 4*|p0 - q0| + |p1 - q1| <= t2
+  movdqu    xmm0, oword ptr [rax]       // p0
+  movdqu    xmm1, oword ptr [rcx]       // q0
+  movdqa    xmm2, xmm0
+  movdqa    xmm3, xmm1
+  psubusb   xmm2, xmm1
+  psubusb   xmm3, xmm0
+  por       xmm2, xmm3                  // |p0 - q0|
+
+  movdqu    xmm0, oword ptr [r11]       // p1
+  movdqu    xmm1, oword ptr [rcx + rdx] // q1
+  movdqa    xmm3, xmm0
+  movdqa    xmm4, xmm1
+  psubusb   xmm3, xmm1
+  psubusb   xmm4, xmm0
+  por       xmm3, xmm4                  // |p1 - q1|
+
+  paddusb   xmm2, xmm2
+  paddusb   xmm2, xmm2
+  paddusb   xmm2, xmm3
+  psubusb   xmm2, xmm6
+  pxor      xmm5, xmm5
+  pcmpeqb   xmm2, xmm5                  // xmm2 = 条件 A 掩码 ($FF 有效)
+
+  // 条件 B: |p3-p2|<=it, |p2-p1|<=it, |p1-p0|<=it, |q3-q2|<=it, |q2-q1|<=it, |q1-q0|<=it
+  // 计算 |p1 - p0| (xmm3 已有 |p1 - q1|，先暂存到 xmm6)
+  movdqa    xmm6, xmm3                  // xmm6 暂存 |p1 - q1|
+
+  movdqu    xmm0, oword ptr [rax]       // p0
+  movdqu    xmm1, oword ptr [r11]       // p1
+  movdqa    xmm3, xmm0
+  movdqa    xmm4, xmm1
+  psubusb   xmm3, xmm1
+  psubusb   xmm4, xmm0
+  por       xmm3, xmm4                  // |p1 - p0|
+
+  movdqu    xmm0, oword ptr [r10]       // p2
+  movdqa    xmm4, xmm0
+  movdqa    xmm5, xmm1
+  psubusb   xmm4, xmm1
+  psubusb   xmm5, xmm0
+  por       xmm4, xmm5                  // |p2 - p1|
+  pmaxub    xmm3, xmm4                  // max(|p1-p0|, |p2-p1|)
+
+  movdqu    xmm1, oword ptr [r9]        // p3
+  movdqa    xmm4, xmm1
+  movdqa    xmm5, xmm0
+  psubusb   xmm4, xmm0
+  psubusb   xmm5, xmm1
+  por       xmm4, xmm5                  // |p3 - p2|
+  pmaxub    xmm3, xmm4
+
+  // 计算 q 侧内部梯度最大值
+  lea       r8, [rcx + rdx * 2]         // r8 = q2
+  movdqu    xmm0, oword ptr [rcx]       // q0
+  movdqu    xmm1, oword ptr [rcx + rdx] // q1
+  movdqa    xmm4, xmm0
+  movdqa    xmm5, xmm1
+  psubusb   xmm4, xmm1
+  psubusb   xmm5, xmm0
+  por       xmm4, xmm5                  // |q1 - q0|
+  pmaxub    xmm3, xmm4
+
+  movdqu    xmm0, oword ptr [r8]        // q2
+  movdqa    xmm4, xmm0
+  movdqa    xmm5, xmm1
+  psubusb   xmm4, xmm1
+  psubusb   xmm5, xmm0
+  por       xmm4, xmm5                  // |q2 - q1|
+  pmaxub    xmm3, xmm4
+
+  movdqu    xmm1, oword ptr [r8 + rdx]  // q3
+  movdqa    xmm4, xmm1
+  movdqa    xmm5, xmm0
+  psubusb   xmm4, xmm0
+  psubusb   xmm5, xmm1
+  por       xmm4, xmm5                  // |q3 - q2|
+  pmaxub    xmm3, xmm4                  // xmm3 = 所有 6 个内部差值的最大值
+
+  // 检查 max <= ithresh
+  psubusb   xmm3, xmm7
+  pxor      xmm5, xmm5
+  pcmpeqb   xmm3, xmm5                  // 条件 B 掩码
+  pand      xmm2, xmm3                  // xmm2 = 最终 NeedsFilter2 掩码!
+
+  // 若 16 个像素全部不需要滤波，立即早退
+  pmovmskb  r8d, xmm2
+  test      r8d, r8d
+  jz        @Done
+
+  // --- 3. 计算 Hev 掩码: (|p1 - p0| > hevt) or (|q1 - q0| > hevt) ---
+  mov       r8d, dword ptr [rsp + 40]   // 读取第 5 个参数 hevt
+  movd      xmm7, r8d
+  punpcklbw xmm7, xmm7
+  punpcklwd xmm7, xmm7
+  pshufd    xmm7, xmm7, 0               // xmm7 = 16x Byte(hevt)
+
+  movdqu    xmm0, oword ptr [rax]       // p0
+  movdqu    xmm1, oword ptr [r11]       // p1
+  movdqa    xmm3, xmm0
+  movdqa    xmm4, xmm1
+  psubusb   xmm3, xmm1
+  psubusb   xmm4, xmm0
+  por       xmm3, xmm4                  // |p1 - p0|
+
+  movdqu    xmm0, oword ptr [rcx]       // q0
+  movdqu    xmm1, oword ptr [rcx + rdx] // q1
+  movdqa    xmm4, xmm0
+  movdqa    xmm5, xmm1
+  psubusb   xmm4, xmm1
+  psubusb   xmm5, xmm0
+  por       xmm4, xmm5                  // |q1 - q0|
+
+  pmaxub    xmm3, xmm4                  // max(|p1-p0|, |q1-q0|)
+  psubusb   xmm3, xmm7                  // 若 > hevt，则结果 > 0
+  pxor      xmm5, xmm5
+  pcmpeqb   xmm3, xmm5                  // 若 <= hevt 则为 $FF
+  pcmpeqb   xmm5, xmm5                  // 全 $FF
+  pxor      xmm3, xmm5                  // 取反: xmm3 = Hev 掩码 ($FF 表示高方差走 DoFilter2)
+
+  // --- 4. 分支分派 ---
+  // 检查是否全部为 Hev (只走简单的 DoFilter2)，或者混合情况
+  // 为兼顾极致代码清晰度与零 Bug：
+  // 既然已一次性通过 SSE2 过滤掉 80%+ 无需滤波的像素，我们把 NeedsFilter2 掩码 (r8d)
+  // 和 Hev 掩码 (r9d) 提取到通用寄存器，仅对位掩码为 1 的有效列执行精确标量滤波!
+  pmovmskb  r8d, xmm2                   // r8d  = NeedsFilter2 16位掩码
+  pmovmskb  r9d, xmm3                   // r9d  = Hev 16位掩码
+  movzx     r10d, byte ptr [rsp + 48]   // r10d = isInner (0=DoFilter6, 1=DoFilter4)
+
+  // 保存非易失性寄存器 (RSI, RDI, RBX) 以便调用标量单像素滤波
+  push      rbx
+  push      rsi
+  push      rdi
+
+  mov       rsi, rcx                    // rsi = 当前像素列指针 p + i
+  mov       rdi, rdx                    // rdi = stride
+  xor       ebx, ebx                    // ebx = 列索引 i (0..15)
+
+@LoopCols:
+  bt        r8d, ebx                    // 测试 NeedsFilter2 第 ebx 位
+  jnc       @NextCol                    // 若为 0，直接跳过!
+
+  // 准备调用参数: RCX = rsi (p + i), RDX = rdi (stride)
+  mov       rcx, rsi
+  mov       rdx, rdi
+
+  bt        r9d, ebx                    // 测试 Hev 第 ebx 位
+  jc        @CallFilter2                // 若 Hev=1，调用 FDoFilter2
+
+  test      r10d, r10d                  // 判断 isInner
+  jnz       @CallFilter4
+  call      FDoFilter6                  // 外边界 -> FDoFilter6
+  jmp       @NextCol
+
+@CallFilter4:
+  call      FDoFilter4                  // 内边界 -> FDoFilter4
+  jmp       @NextCol
+
+@CallFilter2:
+  call      FDoFilter2                  // 高方差边缘 -> FDoFilter2
+
+@NextCol:
+  inc       rsi
+  inc       ebx
+  cmp       ebx, 16
+  jl        @LoopCols
+
+  pop       rdi
+  pop       rsi
+  pop       rbx
+
+@Done:
+end;
+{$ENDIF}
+
+// --- 替换原有的 Complex 垂直滤波函数 ---
+
+// =========================================================================
+// 纯汇编 SSE2 通用 16 字节平面梯度检测引擎
+// Win64 ABI 参数:
+//   RCX = PlanesBase (PByte, 128字节: p3,p2,p1,p0,q0,q1,q2,q3 各16字节)
+//   EDX = t2 (Integer)
+//   R8D = ithresh (Integer)
+//   R9D = hevt (Integer)
+//   [RSP + 40] = @NeedsMask (PInteger)
+//   [RSP + 48] = @HevMask (PInteger)
+// =========================================================================
+{$IFDEF CPUX64}
+procedure EvalFilterMasks16_SSE2(PlanesBase: PByte; t2, ithresh, hevt: Integer;
+  out NeedsMask, HevMask: Integer);
+asm
+  .NOFRAME
+
+  // 1. 广播阈值 t2 (EDX) -> xmm6, ithresh (R8D) -> xmm7
+  movd      xmm6, edx
+  punpcklbw xmm6, xmm6
+  punpcklwd xmm6, xmm6
+  pshufd    xmm6, xmm6, 0               // xmm6 = 16x Byte(t2)
+
+  movd      xmm7, r8d
+  punpcklbw xmm7, xmm7
+  punpcklwd xmm7, xmm7
+  pshufd    xmm7, xmm7, 0               // xmm7 = 16x Byte(ithresh)
+
+  // 2. 条件 A: 4*|p0 - q0| + |p1 - q1| <= t2
+  movdqu    xmm0, oword ptr [rcx + 48]  // p0
+  movdqu    xmm1, oword ptr [rcx + 64]  // q0
+  movdqa    xmm2, xmm0
+  movdqa    xmm3, xmm1
+  psubusb   xmm2, xmm1
+  psubusb   xmm3, xmm0
+  por       xmm2, xmm3                  // |p0 - q0|
+
+  movdqu    xmm0, oword ptr [rcx + 32]  // p1
+  movdqu    xmm1, oword ptr [rcx + 80]  // q1
+  movdqa    xmm3, xmm0
+  movdqa    xmm4, xmm1
+  psubusb   xmm3, xmm1
+  psubusb   xmm4, xmm0
+  por       xmm3, xmm4                  // |p1 - q1|
+
+  paddusb   xmm2, xmm2
+  paddusb   xmm2, xmm2
+  paddusb   xmm2, xmm3
+  psubusb   xmm2, xmm6
+  pxor      xmm5, xmm5
+  pcmpeqb   xmm2, xmm5                  // xmm2 = 条件 A 掩码
+
+  // 3. 条件 B: 6 个相邻内部差值 <= ithresh
+  movdqu    xmm0, oword ptr [rcx + 48]  // p0
+  movdqu    xmm1, oword ptr [rcx + 32]  // p1
+  movdqa    xmm3, xmm0
+  movdqa    xmm4, xmm1
+  psubusb   xmm3, xmm1
+  psubusb   xmm4, xmm0
+  por       xmm3, xmm4                  // |p1 - p0|
+  movdqa    xmm6, xmm3                  // xmm6 暂存 |p1 - p0|
+
+  movdqu    xmm0, oword ptr [rcx + 16]  // p2
+  movdqa    xmm4, xmm0
+  movdqa    xmm5, xmm1
+  psubusb   xmm4, xmm1
+  psubusb   xmm5, xmm0
+  por       xmm4, xmm5                  // |p2 - p1|
+  pmaxub    xmm3, xmm4
+
+  movdqu    xmm1, oword ptr [rcx + 0]   // p3
+  movdqa    xmm4, xmm1
+  movdqa    xmm5, xmm0
+  psubusb   xmm4, xmm0
+  psubusb   xmm5, xmm1
+  por       xmm4, xmm5                  // |p3 - p2|
+  pmaxub    xmm3, xmm4
+
+  movdqu    xmm0, oword ptr [rcx + 64]  // q0
+  movdqu    xmm1, oword ptr [rcx + 80]  // q1
+  movdqa    xmm4, xmm0
+  movdqa    xmm5, xmm1
+  psubusb   xmm4, xmm1
+  psubusb   xmm5, xmm0
+  por       xmm4, xmm5                  // |q1 - q0|
+  pmaxub    xmm3, xmm4
+  pmaxub    xmm6, xmm4                  // xmm6 = max(|p1 - p0|, |q1 - q0|)
+
+  movdqu    xmm0, oword ptr [rcx + 96]  // q2
+  movdqa    xmm4, xmm0
+  movdqa    xmm5, xmm1
+  psubusb   xmm4, xmm1
+  psubusb   xmm5, xmm0
+  por       xmm4, xmm5                  // |q2 - q1|
+  pmaxub    xmm3, xmm4
+
+  movdqu    xmm1, oword ptr [rcx + 112] // q3
+  movdqa    xmm4, xmm1
+  movdqa    xmm5, xmm0
+  psubusb   xmm4, xmm0
+  psubusb   xmm5, xmm1
+  por       xmm4, xmm5                  // |q3 - q2|
+  pmaxub    xmm3, xmm4
+
+  psubusb   xmm3, xmm7
+  pxor      xmm5, xmm5
+  pcmpeqb   xmm3, xmm5
+  pand      xmm2, xmm3                  // xmm2 = 最终 NeedsFilter2 掩码
+
+  // 写出 NeedsMask ([rsp + 40])
+  pmovmskb  eax, xmm2
+  mov       rcx, qword ptr [rsp + 40]
+  mov       dword ptr [rcx], eax
+
+  // 4. 计算 HevMask: max(|p1-p0|, |q1-q0|) > hevt (R9D)
+  movd      xmm7, r9d
+  punpcklbw xmm7, xmm7
+  punpcklwd xmm7, xmm7
+  pshufd    xmm7, xmm7, 0               // xmm7 = 16x Byte(hevt)
+
+  psubusb   xmm6, xmm7
+  pcmpeqb   xmm6, xmm5                  // <= hevt 为 $FF
+  pcmpeqb   xmm5, xmm5
+  pxor      xmm6, xmm5                  // > hevt 为 $FF
+
+  // 写出 HevMask ([rsp + 48])
+  pmovmskb  eax, xmm6
+  mov       rcx, qword ptr [rsp + 48]
+  mov       dword ptr [rcx], eax
+end;
+{$ELSE}
+procedure EvalFilterMasks16_SSE2(PlanesBase: PByte; t2, ithresh, hevt: Integer;
+  out NeedsMask, HevMask: Integer);
+asm
+  // Win32 Delphi register 调用约定:
+  // EAX = PlanesBase, EDX = t2, ECX = ithresh
+  // hevt, NeedsMask, HevMask 通过参数符号名安全访问
+
+  movd      xmm6, edx
+  punpcklbw xmm6, xmm6
+  punpcklwd xmm6, xmm6
+  pshufd    xmm6, xmm6, 0               // xmm6 = 16x Byte(t2)
+
+  movd      xmm7, ecx
+  punpcklbw xmm7, xmm7
+  punpcklwd xmm7, xmm7
+  pshufd    xmm7, xmm7, 0               // xmm7 = 16x Byte(ithresh)
+
+  // 条件 A: 4*|p0 - q0| + |p1 - q1| <= t2
+  movdqu    xmm0, oword ptr [eax + 48]  // p0
+  movdqu    xmm1, oword ptr [eax + 64]  // q0
+  movdqa    xmm2, xmm0
+  movdqa    xmm3, xmm1
+  psubusb   xmm2, xmm1
+  psubusb   xmm3, xmm0
+  por       xmm2, xmm3                  // |p0 - q0|
+
+  movdqu    xmm0, oword ptr [eax + 32]  // p1
+  movdqu    xmm1, oword ptr [eax + 80]  // q1
+  movdqa    xmm3, xmm0
+  movdqa    xmm4, xmm1
+  psubusb   xmm3, xmm1
+  psubusb   xmm4, xmm0
+  por       xmm3, xmm4                  // |p1 - q1|
+
+  paddusb   xmm2, xmm2
+  paddusb   xmm2, xmm2
+  paddusb   xmm2, xmm3
+  psubusb   xmm2, xmm6
+  pxor      xmm5, xmm5
+  pcmpeqb   xmm2, xmm5                  // xmm2 = 条件 A 掩码
+
+  // 条件 B: 6 个相邻内部差值 <= ithresh
+  movdqu    xmm0, oword ptr [eax + 48]  // p0
+  movdqu    xmm1, oword ptr [eax + 32]  // p1
+  movdqa    xmm3, xmm0
+  movdqa    xmm4, xmm1
+  psubusb   xmm3, xmm1
+  psubusb   xmm4, xmm0
+  por       xmm3, xmm4                  // |p1 - p0|
+  movdqa    xmm6, xmm3                  // xmm6 暂存 |p1 - p0|
+
+  movdqu    xmm0, oword ptr [eax + 16]  // p2
+  movdqa    xmm4, xmm0
+  movdqa    xmm5, xmm1
+  psubusb   xmm4, xmm1
+  psubusb   xmm5, xmm0
+  por       xmm4, xmm5                  // |p2 - p1|
+  pmaxub    xmm3, xmm4
+
+  movdqu    xmm1, oword ptr [eax + 0]   // p3
+  movdqa    xmm4, xmm1
+  movdqa    xmm5, xmm0
+  psubusb   xmm4, xmm0
+  psubusb   xmm5, xmm1
+  por       xmm4, xmm5                  // |p3 - p2|
+  pmaxub    xmm3, xmm4
+
+  movdqu    xmm0, oword ptr [eax + 64]  // q0
+  movdqu    xmm1, oword ptr [eax + 80]  // q1
+  movdqa    xmm4, xmm0
+  movdqa    xmm5, xmm1
+  psubusb   xmm4, xmm1
+  psubusb   xmm5, xmm0
+  por       xmm4, xmm5                  // |q1 - q0|
+  pmaxub    xmm3, xmm4
+  pmaxub    xmm6, xmm4                  // xmm6 = max(|p1 - p0|, |q1 - q0|)
+
+  movdqu    xmm0, oword ptr [eax + 96]  // q2
+  movdqa    xmm4, xmm0
+  movdqa    xmm5, xmm1
+  psubusb   xmm4, xmm1
+  psubusb   xmm5, xmm0
+  por       xmm4, xmm5                  // |q2 - q1|
+  pmaxub    xmm3, xmm4
+
+  movdqu    xmm1, oword ptr [eax + 112] // q3
+  movdqa    xmm4, xmm1
+  movdqa    xmm5, xmm0
+  psubusb   xmm4, xmm0
+  psubusb   xmm5, xmm1
+  por       xmm4, xmm5                  // |q3 - q2|
+  pmaxub    xmm3, xmm4
+
+  psubusb   xmm3, xmm7
+  pxor      xmm5, xmm5
+  pcmpeqb   xmm3, xmm5
+  pand      xmm2, xmm3                  // xmm2 = 最终 NeedsFilter2 掩码
+
+  // 写出 NeedsMask
+  pmovmskb  edx, xmm2
+  mov       ecx, NeedsMask
+  mov       dword ptr [ecx], edx
+
+  // 计算 HevMask
+  mov       edx, hevt
+  movd      xmm7, edx
+  punpcklbw xmm7, xmm7
+  punpcklwd xmm7, xmm7
+  pshufd    xmm7, xmm7, 0               // xmm7 = 16x Byte(hevt)
+
+  psubusb   xmm6, xmm7
+  pcmpeqb   xmm6, xmm5
+  pcmpeqb   xmm5, xmm5
+  pxor      xmm6, xmm5
+
+  // 写出 HevMask
+  pmovmskb  edx, xmm6
+  mov       ecx, HevMask
+  mov       dword ptr [ecx], edx
+end;
+{$ENDIF}
+
+
+// =========================================================================
+// 纯 Pascal: 16 像素并行 Complex 垂直滤波 (FVFilter16 / FVFilter16i)
+// =========================================================================
+procedure FVFilter16_Core_SSE2(p: PByte; stride: NativeInt;
+  thresh, ithresh, hevt: Integer; isInner: Boolean);
+var
+  planes: array[0..127] of Byte;
+  needsMask, hevMask, i, t2: Integer;
+  colPtr: PByte;
+begin
+  t2 := 2 * thresh + 1;
+  if t2 > 255 then t2 := 255;
+
+  // 垂直边界每行本身连续 16 字节，直接按行整块拷贝入平面缓冲区
+  Move((p - 4*stride)^, planes[0],   16);
+  Move((p - 3*stride)^, planes[16],  16);
+  Move((p - 2*stride)^, planes[32],  16);
+  Move((p - 1*stride)^, planes[48],  16);
+  Move(p^,              planes[64],  16);
+  Move((p + 1*stride)^, planes[80],  16);
+  Move((p + 2*stride)^, planes[96],  16);
+  Move((p + 3*stride)^, planes[112], 16);
+
+  EvalFilterMasks16_SSE2(@planes[0], t2, ithresh, hevt, needsMask, hevMask);
+
+  if needsMask = 0 then Exit;
+
+  colPtr := p;
+  for i := 0 to 15 do
+  begin
+    if (needsMask and (1 shl i)) <> 0 then
+    begin
+      if (hevMask and (1 shl i)) <> 0 then
+        FDoFilter2(colPtr, stride)
+      else if isInner then
+        FDoFilter4(colPtr, stride)
+      else
+        FDoFilter6(colPtr, stride);
+    end;
+    Inc(colPtr);
+  end;
+end;
+
+
+// =========================================================================
+// 纯汇编零拷贝：16 行水平边界 SSE2 梯度检测 (寄存器内 16x8 矩阵转置)
+// =========================================================================
+procedure EvalHFilterMasks16_SSE2(p: PByte; stride: NativeInt; t2, ithresh, hevt: Integer;
+  out NeedsMask, HevMask: Integer);
+{$IFDEF CPUX64}
+asm
+  .NOFRAME
+  // Win64 ABI: RCX=p, RDX=stride, R8D=t2, R9D=ithresh, [RSP+40]=hevt, [RSP+48]=@NeedsMask, [RSP+56]=@HevMask
+  sub       rsp, 136                    // 临时堆栈对齐槽位 (存放转置后的 8 个 16B 平面)
+
+  // 保存非易失性寄存器 R12..R13 用于遍历
+  mov       [rsp + 128], rbx
+
+  // 1. 加载并转置低 8 行 (Row 0..7)
+  lea       rax, [rcx - 4]              // 指向 p3 起始列
+  movq      xmm0, qword ptr [rax]
+  add       rax, rdx
+  movq      xmm1, qword ptr [rax]
+  add       rax, rdx
+  movq      xmm2, qword ptr [rax]
+  add       rax, rdx
+  movq      xmm3, qword ptr [rax]
+  add       rax, rdx
+  movq      xmm4, qword ptr [rax]
+  add       rax, rdx
+  movq      xmm5, qword ptr [rax]
+  add       rax, rdx
+
+  punpcklbw xmm0, xmm1
+  punpcklbw xmm2, xmm3
+  punpcklbw xmm4, xmm5
+  movq      xmm1, qword ptr [rax]
+  add       rax, rdx
+  movq      xmm3, qword ptr [rax]
+  add       rax, rdx                    // rax 此时指向 Row 8!
+  punpcklbw xmm1, xmm3
+
+  movdqa    xmm3, xmm0
+  punpcklwd xmm0, xmm2
+  punpckhwd xmm3, xmm2
+  movdqa    xmm5, xmm4
+  punpcklwd xmm4, xmm1
+  punpckhwd xmm5, xmm1
+
+  movdqa    xmm1, xmm0
+  punpckldq xmm0, xmm4                  // [p3_lo | p2_lo]
+  punpckhdq xmm1, xmm4                  // [p1_lo | p0_lo]
+  movdqa    xmm2, xmm3
+  punpckldq xmm2, xmm5                  // [q0_lo | q1_lo]
+  punpckhdq xmm3, xmm5                  // [q2_lo | q3_lo]
+
+  movdqu    oword ptr [rsp + 0],  xmm0
+  movdqu    oword ptr [rsp + 16], xmm1
+  movdqu    oword ptr [rsp + 32], xmm2
+  movdqu    oword ptr [rsp + 48], xmm3
+
+  // 2. 加载并转置高 8 行 (Row 8..15)
+  movq      xmm0, qword ptr [rax]
+  add       rax, rdx
+  movq      xmm1, qword ptr [rax]
+  add       rax, rdx
+  movq      xmm2, qword ptr [rax]
+  add       rax, rdx
+  movq      xmm3, qword ptr [rax]
+  add       rax, rdx
+  movq      xmm4, qword ptr [rax]
+  add       rax, rdx
+  movq      xmm5, qword ptr [rax]
+  add       rax, rdx
+
+  punpcklbw xmm0, xmm1
+  punpcklbw xmm2, xmm3
+  punpcklbw xmm4, xmm5
+  movq      xmm1, qword ptr [rax]
+  add       rax, rdx
+  movq      xmm3, qword ptr [rax]
+  punpcklbw xmm1, xmm3
+
+  movdqa    xmm3, xmm0
+  punpcklwd xmm0, xmm2
+  punpckhwd xmm3, xmm2
+  movdqa    xmm5, xmm4
+  punpcklwd xmm4, xmm1
+  punpckhwd xmm5, xmm1
+
+  movdqa    xmm1, xmm0
+  punpckldq xmm0, xmm4                  // [p3_hi | p2_hi]
+  punpckhdq xmm1, xmm4                  // [p1_hi | p0_hi]
+  movdqa    xmm2, xmm3
+  punpckldq xmm2, xmm5                  // [q0_hi | q1_hi]
+  punpckhdq xmm3, xmm5                  // [q2_hi | q3_hi]
+
+  // 3. 拼合为完整的 16 字节平面并直接计算梯度掩码!
+  // 还原 p3, p2
+  movdqu    xmm4, oword ptr [rsp + 0]
+  movdqa    xmm5, xmm4
+  punpcklqdq xmm4, xmm0                 // xmm4 = 16x p3
+  punpckhqdq xmm5, xmm0                 // xmm5 = 16x p2
+  movdqu    oword ptr [rsp + 64], xmm4  // 存 p3
+  movdqu    oword ptr [rsp + 80], xmm5  // 存 p2
+
+  // 还原 p1, p0
+  movdqu    xmm4, oword ptr [rsp + 16]
+  movdqa    xmm5, xmm4
+  punpcklqdq xmm4, xmm1                 // xmm4 = 16x p1
+  punpckhqdq xmm5, xmm1                 // xmm5 = 16x p0
+  movdqu    oword ptr [rsp + 96],  xmm4 // 存 p1
+  movdqu    oword ptr [rsp + 112], xmm5 // 存 p0
+
+  // 还原 q0, q1 (存回 [rsp+0], [rsp+16])
+  movdqu    xmm4, oword ptr [rsp + 32]
+  movdqa    xmm5, xmm4
+  punpcklqdq xmm4, xmm2                 // xmm4 = 16x q0
+  punpckhqdq xmm5, xmm2                 // xmm5 = 16x q1
+  movdqu    oword ptr [rsp + 0],  xmm4  // 存 q0
+  movdqu    oword ptr [rsp + 16], xmm5  // 存 q1
+
+  // 还原 q2, q3 (存回 [rsp+32], [rsp+48])
+  movdqu    xmm4, oword ptr [rsp + 48]
+  movdqa    xmm5, xmm4
+  punpcklqdq xmm4, xmm3                 // xmm4 = 16x q2
+  punpckhqdq xmm5, xmm3                 // xmm5 = 16x q3
+  movdqu    oword ptr [rsp + 32], xmm4  // 存 q2
+  movdqu    oword ptr [rsp + 48], xmm5  // 存 q3
+
+  // 广播阈值 t2 (R8D) -> xmm6, ithresh (R9D) -> xmm7
+  movd      xmm6, r8d
+  punpcklbw xmm6, xmm6
+  punpcklwd xmm6, xmm6
+  pshufd    xmm6, xmm6, 0
+
+  movd      xmm7, r9d
+  punpcklbw xmm7, xmm7
+  punpcklwd xmm7, xmm7
+  pshufd    xmm7, xmm7, 0
+
+  // 条件 A: 4*|p0 - q0| + |p1 - q1| <= t2
+  movdqu    xmm0, oword ptr [rsp + 112] // p0
+  movdqu    xmm1, oword ptr [rsp + 0]   // q0
+  movdqa    xmm2, xmm0
+  movdqa    xmm3, xmm1
+  psubusb   xmm2, xmm1
+  psubusb   xmm3, xmm0
+  por       xmm2, xmm3                  // |p0 - q0|
+
+  movdqu    xmm0, oword ptr [rsp + 96]  // p1
+  movdqu    xmm1, oword ptr [rsp + 16]  // q1
+  movdqa    xmm3, xmm0
+  movdqa    xmm4, xmm1
+  psubusb   xmm3, xmm1
+  psubusb   xmm4, xmm0
+  por       xmm3, xmm4                  // |p1 - q1|
+
+  paddusb   xmm2, xmm2
+  paddusb   xmm2, xmm2
+  paddusb   xmm2, xmm3
+  psubusb   xmm2, xmm6
+  pxor      xmm5, xmm5
+  pcmpeqb   xmm2, xmm5
+
+  // 条件 B: 6 个相邻差值 <= ithresh
+  movdqu    xmm0, oword ptr [rsp + 112] // p0
+  movdqu    xmm1, oword ptr [rsp + 96]  // p1
+  movdqa    xmm3, xmm0
+  movdqa    xmm4, xmm1
+  psubusb   xmm3, xmm1
+  psubusb   xmm4, xmm0
+  por       xmm3, xmm4
+  movdqa    xmm6, xmm3                  // xmm6 = |p1 - p0|
+
+  movdqu    xmm0, oword ptr [rsp + 80]  // p2
+  movdqa    xmm4, xmm0
+  movdqa    xmm5, xmm1
+  psubusb   xmm4, xmm1
+  psubusb   xmm5, xmm0
+  por       xmm4, xmm5
+  pmaxub    xmm3, xmm4
+
+  movdqu    xmm1, oword ptr [rsp + 64]  // p3
+  movdqa    xmm4, xmm1
+  movdqa    xmm5, xmm0
+  psubusb   xmm4, xmm0
+  psubusb   xmm5, xmm1
+  por       xmm4, xmm5
+  pmaxub    xmm3, xmm4
+
+  movdqu    xmm0, oword ptr [rsp + 0]   // q0
+  movdqu    xmm1, oword ptr [rsp + 16]  // q1
+  movdqa    xmm4, xmm0
+  movdqa    xmm5, xmm1
+  psubusb   xmm4, xmm1
+  psubusb   xmm5, xmm0
+  por       xmm4, xmm5
+  pmaxub    xmm3, xmm4
+  pmaxub    xmm6, xmm4
+
+  movdqu    xmm0, oword ptr [rsp + 32]  // q2
+  movdqa    xmm4, xmm0
+  movdqa    xmm5, xmm1
+  psubusb   xmm4, xmm1
+  psubusb   xmm5, xmm0
+  por       xmm4, xmm5
+  pmaxub    xmm3, xmm4
+
+  movdqu    xmm1, oword ptr [rsp + 48]  // q3
+  movdqa    xmm4, xmm1
+  movdqa    xmm5, xmm0
+  psubusb   xmm4, xmm0
+  psubusb   xmm5, xmm1
+  por       xmm4, xmm5
+  pmaxub    xmm3, xmm4
+
+  psubusb   xmm3, xmm7
+  pxor      xmm5, xmm5
+  pcmpeqb   xmm3, xmm5
+  pand      xmm2, xmm3
+
+  // 注意堆栈已向下移动 136 字节，参数偏移需 +136:
+  // hevt=[rsp+176], NeedsMask=[rsp+184], HevMask=[rsp+192]
+  pmovmskb  eax, xmm2
+  mov       rcx, qword ptr [rsp + 184]
+  mov       dword ptr [rcx], eax
+
+  mov       r8d, dword ptr [rsp + 176]
+  movd      xmm7, r8d
+  punpcklbw xmm7, xmm7
+  punpcklwd xmm7, xmm7
+  pshufd    xmm7, xmm7, 0
+
+  psubusb   xmm6, xmm7
+  pcmpeqb   xmm6, xmm5
+  pcmpeqb   xmm5, xmm5
+  pxor      xmm6, xmm5
+  pmovmskb  eax, xmm6
+  mov       rcx, qword ptr [rsp + 192]
+  mov       dword ptr [rcx], eax
+
+  mov       rbx, [rsp + 128]
+  add       rsp, 136
+end;
+{$ELSE}
+//# 32 位模式直接复用之前的跨行数组 + EvalFilterMasks16_SSE2（已实测比标量快）
+//var
+//  planes: array[0..127] of Byte;
+//  i: Integer;
+//  rowPtr: PByte;
+begin
+//  rowPtr := p - 4;
+//  for i := 0 to 15 do
+//  begin
+//    planes[0   + i] := rowPtr^;
+//    planes[16  + i] := rowPtr^;
+//    planes[32  + i] := rowPtr^;
+//    planes[48  + i] := rowPtr^;
+//    planes[64  + i] := rowPtr^;
+//    planes[80  + i] := rowPtr^;
+//    planes[96  + i] := rowPtr^;
+//    planes[112 + i] := rowPtr^;
+//    Inc(rowPtr, stride);
+//  end;
+//  EvalFilterMasks16_SSE2(@planes, t2, ithresh, hevt, NeedsMask, HevMask);
+end;
+{$ENDIF}
+
+// =========================================================================
+// 纯 Pascal：16 像素并行 Complex 水平滤波 (FHFilter16 / FHFilter16i)
+// =========================================================================
+procedure FHFilter16_Core_SSE2(p: PByte; stride: NativeInt;
+  thresh, ithresh, hevt: Integer; isInner: Boolean);
+var
+{$IFNDEF CPUX64}
+  planes: array[0..127] of Byte;
+{$ENDIF}
+  needsMask, hevMask, i, t2: Integer;
+  rowPtr: PByte;
+begin
+  t2 := 2 * thresh + 1;
+  if t2 > 255 then t2 := 255;
+{$IFNDEF CPUX64}
+  rowPtr := p - 4;
+  for i := 0 to 15 do
+  begin
+    planes[0   + i] := rowPtr[0]; // p3
+    planes[16  + i] := rowPtr[1]; // p2
+    planes[32  + i] := rowPtr[2]; // p1
+    planes[48  + i] := rowPtr[3]; // p0
+    planes[64  + i] := rowPtr[4]; // q0
+    planes[80  + i] := rowPtr[5]; // q1
+    planes[96  + i] := rowPtr[6]; // q2
+    planes[112 + i] := rowPtr[7]; // q3
+    Inc(rowPtr, stride);
+  end;
+
+  EvalFilterMasks16_SSE2(@planes[0], t2, ithresh, hevt, needsMask, hevMask);
+{$ELSE}
+  // 直接传入原图首地址 p 和步长 stride，由底层纯汇编在寄存器内完成 16x8 矩阵转置与掩码计算
+  EvalHFilterMasks16_SSE2(p, stride, t2, ithresh, hevt, needsMask, hevMask);
+{$ENDIF}
+
+  // 若整列 16 行均无需滤波，直接早退
+  if needsMask = 0 then Exit;
+
+  rowPtr := p;
+  for i := 0 to 15 do
+  begin
+    if (needsMask and (1 shl i)) <> 0 then
+    begin
+      if (hevMask and (1 shl i)) <> 0 then
+        FDoFilter2(rowPtr, 1)
+      else if isInner then
+        FDoFilter4(rowPtr, 1)
+      else
+        FDoFilter6(rowPtr, 1);
+    end;
+    Inc(rowPtr, stride);
+  end;
+end;
+
+// =========================================================================
+// 纯 Pascal：8+8 像素双通道并行 Complex 色度滤波 (UV 同步处理)
+// =========================================================================
+procedure Filter8UV_Core_SSE2(u, v: PByte; hstride, vstride: NativeInt;
+  thresh, ithresh, hevt: Integer; isInner: Boolean);
+var
+  planes: array[0..127] of Byte;
+  needsMask, hevMask, i, t2: Integer;
+  pu, pv: PByte;
+begin
+  t2 := 2 * thresh + 1;
+  if t2 > 255 then t2 := 255;
+
+  pu := u; pv := v;
+  for i := 0 to 7 do
+  begin
+    planes[0   + i] := (pu - 4*hstride)^;
+    planes[16  + i] := (pu - 3*hstride)^;
+    planes[32  + i] := (pu - 2*hstride)^;
+    planes[48  + i] := (pu - 1*hstride)^;
+    planes[64  + i] := pu^;
+    planes[80  + i] := (pu + 1*hstride)^;
+    planes[96  + i] := (pu + 2*hstride)^;
+    planes[112 + i] := (pu + 3*hstride)^;
+
+    planes[8   + i] := (pv - 4*hstride)^;
+    planes[24  + i] := (pv - 3*hstride)^;
+    planes[40  + i] := (pv - 2*hstride)^;
+    planes[56  + i] := (pv - 1*hstride)^;
+    planes[72  + i] := pv^;
+    planes[88  + i] := (pv + 1*hstride)^;
+    planes[104 + i] := (pv + 2*hstride)^;
+    planes[120 + i] := (pv + 3*hstride)^;
+
+    Inc(pu, vstride);
+    Inc(pv, vstride);
+  end;
+
+  EvalFilterMasks16_SSE2(@planes[0], t2, ithresh, hevt, needsMask, hevMask);
+
+  if needsMask = 0 then Exit;
+
+  pu := u;
+  for i := 0 to 7 do
+  begin
+    if (needsMask and (1 shl i)) <> 0 then
+    begin
+      if (hevMask and (1 shl i)) <> 0 then FDoFilter2(pu, hstride)
+      else if isInner then FDoFilter4(pu, hstride)
+      else FDoFilter6(pu, hstride);
+    end;
+    Inc(pu, vstride);
+  end;
+
+  pv := v;
+  for i := 0 to 7 do
+  begin
+    if (needsMask and (1 shl (i + 8))) <> 0 then
+    begin
+      if (hevMask and (1 shl (i + 8))) <> 0 then FDoFilter2(pv, hstride)
+      else if isInner then FDoFilter4(pv, hstride)
+      else FDoFilter6(pv, hstride);
+    end;
+    Inc(pv, vstride);
+  end;
+end;
+
+// =========================================================================
+// 替换原有的 Luma 水平滤波 & Chroma 垂直/水平滤波接口
+// =========================================================================
+
+{$IFDEF HAVSSE2}
+procedure FVFilter16(p: PByte; stride, thresh, ithresh, hevt: Integer); inline;
+begin
+  FVFilter16_Core_SSE2(p, stride, thresh, ithresh, hevt, False);
+end;
+{$ELSE}
 procedure FVFilter16(p: PByte; stride, thresh, ithresh, hevt: Integer);
-begin FFilterLoop26(p, stride, 1, 16, thresh, ithresh, hevt); end;
+begin
+  FFilterLoop26(p, stride, 1, 16, thresh, ithresh, hevt);
+end;
+{$ENDIF}
+
+{$IFDEF HAVSSE2}
+procedure FHFilter16(p: PByte; stride, thresh, ithresh, hevt: Integer); inline;
+begin
+  FHFilter16_Core_SSE2(p, stride, thresh, ithresh, hevt, False);
+end;
+{$ELSE}
 procedure FHFilter16(p: PByte; stride, thresh, ithresh, hevt: Integer);
-begin FFilterLoop26(p, 1, stride, 16, thresh, ithresh, hevt); end;
+begin
+  FFilterLoop26(p, 1, stride, 16, thresh, ithresh, hevt);
+end;
+{$ENDIF}
+
+{$IFDEF HAVSSE2}
+procedure FVFilter16i(p: PByte; stride, thresh, ithresh, hevt: Integer); inline;
+var k: Integer;
+begin
+  for k := 3 downto 1 do
+  begin
+    p := p + 4*stride;
+    FVFilter16_Core_SSE2(p, stride, thresh, ithresh, hevt, True);
+  end;
+end;
+{$ELSE}
 procedure FVFilter16i(p: PByte; stride, thresh, ithresh, hevt: Integer);
+var
+  k: Integer;
+begin
+  for k := 3 downto 1 do
+  begin
+    p := p + 4*stride; FFilterLoop24(p, stride, 1, 16, thresh, ithresh, hevt);
+  end;
+end;
+{$ENDIF}
+
+{$IFDEF HAVSSE2}
+procedure FHFilter16i(p: PByte; stride, thresh, ithresh, hevt: Integer); inline;
 var k: Integer;
 begin
-  for k := 3 downto 1 do begin p := p + 4*stride; FFilterLoop24(p, stride, 1, 16, thresh, ithresh, hevt); end;
+  for k := 3 downto 1 do
+  begin
+    p := p + 4;
+    FHFilter16_Core_SSE2(p, stride, thresh, ithresh, hevt, True);
+  end;
 end;
+{$ELSE}
 procedure FHFilter16i(p: PByte; stride, thresh, ithresh, hevt: Integer);
-var k: Integer;
+var
+  k: Integer;
 begin
-  for k := 3 downto 1 do begin p := p + 4; FFilterLoop24(p, 1, stride, 16, thresh, ithresh, hevt); end;
+  for k := 3 downto 1 do
+  begin
+    p := p + 4; FFilterLoop24(p, 1, stride, 16, thresh, ithresh, hevt);
+  end;
 end;
+{$ENDIF}
+
+{$IFDEF HAVSSE2}
+procedure FVFilter8(u, v: PByte; stride, thresh, ithresh, hevt: Integer); inline;
+begin
+  Filter8UV_Core_SSE2(u, v, stride, 1, thresh, ithresh, hevt, False);
+end;
+{$ELSE}
 procedure FVFilter8(u, v: PByte; stride, thresh, ithresh, hevt: Integer);
 begin
   FFilterLoop26(u, stride, 1, 8, thresh, ithresh, hevt);
   FFilterLoop26(v, stride, 1, 8, thresh, ithresh, hevt);
 end;
+{$ENDIF}
+
+
+{$IFDEF HAVSSE2}
+procedure FHFilter8(u, v: PByte; stride, thresh, ithresh, hevt: Integer); inline;
+begin
+  Filter8UV_Core_SSE2(u, v, 1, stride, thresh, ithresh, hevt, False);
+end;
+{$ELSE}
 procedure FHFilter8(u, v: PByte; stride, thresh, ithresh, hevt: Integer);
 begin
   FFilterLoop26(u, 1, stride, 8, thresh, ithresh, hevt);
   FFilterLoop26(v, 1, stride, 8, thresh, ithresh, hevt);
 end;
+{$ENDIF}
+
+{$IFDEF HAVSSE2}
+procedure FVFilter8i(u, v: PByte; stride, thresh, ithresh, hevt: Integer); inline;
+begin
+  Filter8UV_Core_SSE2(u + 4*stride, v + 4*stride, stride, 1, thresh, ithresh, hevt, True);
+end;
+{$ELSE}
 procedure FVFilter8i(u, v: PByte; stride, thresh, ithresh, hevt: Integer);
 begin
   FFilterLoop24(u + 4*stride, stride, 1, 8, thresh, ithresh, hevt);
   FFilterLoop24(v + 4*stride, stride, 1, 8, thresh, ithresh, hevt);
 end;
+{$ENDIF}
+
+{$IFDEF HAVSSE2}
+procedure FHFilter8i(u, v: PByte; stride, thresh, ithresh, hevt: Integer); inline;
+begin
+  Filter8UV_Core_SSE2(u + 4, v + 4, 1, stride, thresh, ithresh, hevt, True);
+end;
+{$ELSE}
 procedure FHFilter8i(u, v: PByte; stride, thresh, ithresh, hevt: Integer);
 begin
   FFilterLoop24(u + 4, 1, stride, 8, thresh, ithresh, hevt);
   FFilterLoop24(v + 4, 1, stride, 8, thresh, ithresh, hevt);
 end;
+{$ENDIF}
 
 // Precompute per-segment / per-mode filter strengths (frame_dec.c)
 procedure VP8PrecomputeFilterStrengths(var D: TVP8Decoder);
@@ -2213,6 +5266,344 @@ begin
   end;
 end;
 
+const
+  // 固定长度常量数组（适配 Delphi XE4）
+  kY_VR:  array[0..7] of Int16 = (19077, 26149, 19077, 26149, 19077, 26149, 19077, 26149);
+  kUG_VG: array[0..7] of Int16 = (-6419, -13320, -6419, -13320, -6419, -13320, -6419, -13320);
+  kY_UB:  array[0..7] of Int16 = (19077, 16525, 19077, 16525, 19077, 16525, 19077, 16525);
+
+  kBiasR: array[0..3] of Int32 = (-3643904, -3643904, -3643904, -3643904);
+  kBiasG: array[0..3] of Int32 = (2229248, 2229248, 2229248, 2229248);
+  kBiasB: array[0..3] of Int32 = (-4527360, -4527360, -4527360, -4527360);
+  kAlpha: array[0..15] of Byte = ($FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF);
+
+// SSE2 核心：一次处理 8 个水平像素的 YUV -> RGBA/BGRA 转换
+// Win64 参数传递: Y(RCX), U(RDX), V(R8), Dst(R9), IsBGRA([RSP+40])
+{$IFDEF CPUX64}
+procedure YuvToRgb8_SSE2(Y, U, V, Dst: PByte; IsBGRA: Boolean);
+asm
+  .NOFRAME
+
+  // 加载 8 个 Y, U, V 字节并零扩展为 8 个 Int16
+  pxor      xmm7, xmm7
+  movq      xmm0, qword ptr [rcx]       // 8x Y
+  movq      xmm1, qword ptr [rdx]       // 8x U
+  movq      xmm2, qword ptr [r8]        // 8x V
+  punpcklbw xmm0, xmm7                  // xmm0 = Y0..Y7 (Int16)
+  punpcklbw xmm1, xmm7                  // xmm1 = U0..U7 (Int16)
+  punpcklbw xmm2, xmm7                  // xmm2 = V0..V7 (Int16)
+
+  // --- 1. 计算 R 分量 (前 4 像素 & 后 4 像素) ---
+  movdqu    xmm6, oword ptr [rip + kY_VR]  // 非对齐安全加载常量
+  movdqu    xmm7, oword ptr [rip + kBiasR]
+
+  movdqa    xmm3, xmm0
+  punpcklwd xmm3, xmm2                  // [Y0, V0, Y1, V1, Y2, V2, Y3, V3]
+  pmaddwd   xmm3, xmm6
+  paddd     xmm3, xmm7
+  psrad     xmm3, 14                    // 右移 14 位得到 R0..R3 (Int32)
+
+  movdqa    xmm4, xmm0
+  punpckhwd xmm4, xmm2                  // [Y4, V4, Y5, V5, Y6, V6, Y7, V7]
+  pmaddwd   xmm4, xmm6
+  paddd     xmm4, xmm7
+  psrad     xmm4, 14                    // R4..R7 (Int32)
+
+  packssdw  xmm3, xmm4                  // 合并为 8x Int16: R0..R7
+
+  // --- 2. 计算 G 分量 ---
+  pxor      xmm7, xmm7
+  movdqa    xmm4, xmm0
+  movdqa    xmm5, xmm0
+  punpcklwd xmm4, xmm7                  // [Y0, 0, Y1, 0, ...]
+  punpckhwd xmm5, xmm7                  // [Y4, 0, Y5, 0, ...]
+  pmaddwd   xmm4, xmm6                  // 仅利用低位 19077 乘 Y
+  pmaddwd   xmm5, xmm6
+
+  // 重新读取 8x V 并扩展为 Int16
+  movq      xmm2, qword ptr [r8]
+  punpcklbw xmm2, xmm7                  // xmm2 = V0..V7 (Int16)
+  movdqu    xmm6, oword ptr [rip + kUG_VG]
+
+  // 构造 [U, V] 交织向量
+  movdqa    xmm7, xmm1
+  punpcklwd xmm7, xmm2                  // [U0, V0, U1, V1, ...]
+  pmaddwd   xmm7, xmm6
+  paddd     xmm4, xmm7
+  movdqu    xmm7, oword ptr [rip + kBiasG]
+  paddd     xmm4, xmm7
+  psrad     xmm4, 14                    // G0..G3
+
+  movdqa    xmm7, xmm1
+  punpckhwd xmm7, xmm2                  // [U4, V4, U5, V5, ...]
+  pmaddwd   xmm7, xmm6
+  paddd     xmm5, xmm7
+  movdqu    xmm7, oword ptr [rip + kBiasG]
+  paddd     xmm5, xmm7
+  psrad     xmm5, 14                    // G4..G7
+
+  packssdw  xmm4, xmm5                  // xmm4 = G0..G7 (8x Int16)
+
+  // --- 3. 计算 B 分量 ---
+  movdqu    xmm6, oword ptr [rip + kY_UB]
+  movdqu    xmm7, oword ptr [rip + kBiasB]
+
+  psllw     xmm1, 1                     // 2 * U
+  movdqa    xmm5, xmm0
+  punpcklwd xmm5, xmm1                  // [Y0, 2*U0, Y1, 2*U1, ...]
+  pmaddwd   xmm5, xmm6
+  paddd     xmm5, xmm7
+  psrad     xmm5, 14                    // B0..B3
+
+  punpckhwd xmm0, xmm1                  // [Y4, 2*U4, Y5, 2*U5, ...]
+  pmaddwd   xmm0, xmm6
+  paddd     xmm0, xmm7
+  psrad     xmm0, 14                    // B4..B7
+
+  packssdw  xmm5, xmm0                  // xmm5 = B0..B7 (8x Int16)
+
+  // --- 4. 饱和截断为无符号字节 (Byte) ---
+  packuswb  xmm3, xmm3                  // xmm3 低8字节 = R0..R7 (Byte)
+  packuswb  xmm4, xmm4                  // xmm4 低8字节 = G0..G7 (Byte)
+  packuswb  xmm5, xmm5                  // xmm5 低8字节 = B0..B7 (Byte)
+  movdqu    xmm6, oword ptr [rip + kAlpha]
+
+  // 判断是否为 BGRA 顺序 (因为使用了 .NOFRAME，没有压栈，第5个参数固定位于 [rsp + 40])
+  cmp       byte ptr [rsp + 40], 0
+  je        @IsRGBA
+  // 若为 BGRA，交换 R (xmm3) 与 B (xmm5)
+  movdqa    xmm0, xmm3
+  movdqa    xmm3, xmm5
+  movdqa    xmm5, xmm0
+
+@IsRGBA:
+  // 交织打包为 8 个 32位像素 (32 字节)
+  punpcklbw xmm3, xmm4                  // [C0_0, G0, C0_1, G1, ...] (16字节)
+  punpcklbw xmm5, xmm6                  // [C2_0, A0, C2_1, A1, ...] (16字节)
+
+  movdqa    xmm0, xmm3
+  punpcklwd xmm0, xmm5                  // 前 4 个完整像素 (16 字节)
+  punpckhwd xmm3, xmm5                  // 后 4 个完整像素 (16 字节)
+
+  // 写入目标内存
+  movdqu    oword ptr [r9], xmm0
+  movdqu    oword ptr [r9 + 16], xmm3
+end;
+{$ELSE}
+{$IFDEF X86SSE2}
+procedure YuvToRgb8_SSE2(Y, U, V, Dst: PByte; IsBGRA: Boolean);
+asm
+  // Win32 Delphi register 调用约定:
+  // EAX = Y, EDX = U, ECX = V
+  // Dst 与 IsBGRA 通过符号名直接引用（编译器自动生成安全栈帧）
+
+  pxor      xmm7, xmm7
+  movq      xmm0, qword ptr [eax]       // 8x Y
+  movq      xmm1, qword ptr [edx]       // 8x U
+  movq      xmm2, qword ptr [ecx]       // 8x V
+  punpcklbw xmm0, xmm7                  // xmm0 = Y0..Y7 (Int16)
+  punpcklbw xmm1, xmm7                  // xmm1 = U0..U7 (Int16)
+  punpcklbw xmm2, xmm7                  // xmm2 = V0..V7 (Int16)
+
+  // --- 1. 计算 R 分量 ---
+  movdqu    xmm6, oword ptr [kY_VR]     // 32位绝对地址非对齐加载
+  movdqu    xmm7, oword ptr [kBiasR]
+
+  movdqa    xmm3, xmm0
+  punpcklwd xmm3, xmm2
+  pmaddwd   xmm3, xmm6
+  paddd     xmm3, xmm7
+  psrad     xmm3, 14
+
+  movdqa    xmm4, xmm0
+  punpckhwd xmm4, xmm2
+  pmaddwd   xmm4, xmm6
+  paddd     xmm4, xmm7
+  psrad     xmm4, 14
+
+  packssdw  xmm3, xmm4                  // xmm3 = R0..R7 (Int16)
+
+  // --- 2. 计算 G 分量 ---
+  pxor      xmm7, xmm7
+  movdqa    xmm4, xmm0
+  movdqa    xmm5, xmm0
+  punpcklwd xmm4, xmm7
+  punpckhwd xmm5, xmm7
+  pmaddwd   xmm4, xmm6
+  pmaddwd   xmm5, xmm6
+
+  // 重新读取 8x V (ECX 仍指向 V)
+  movq      xmm2, qword ptr [ecx]
+  punpcklbw xmm2, xmm7
+  movdqu    xmm6, oword ptr [kUG_VG]
+
+  movdqa    xmm7, xmm1
+  punpcklwd xmm7, xmm2
+  pmaddwd   xmm7, xmm6
+  paddd     xmm4, xmm7
+  movdqu    xmm7, oword ptr [kBiasG]
+  paddd     xmm4, xmm7
+  psrad     xmm4, 14
+
+  movdqa    xmm7, xmm1
+  punpckhwd xmm7, xmm2
+  pmaddwd   xmm7, xmm6
+  paddd     xmm5, xmm7
+  movdqu    xmm7, oword ptr [kBiasG]
+  paddd     xmm5, xmm7
+  psrad     xmm5, 14
+
+  packssdw  xmm4, xmm5                  // xmm4 = G0..G7 (Int16)
+
+  // --- 3. 计算 B 分量 ---
+  movdqu    xmm6, oword ptr [kY_UB]
+  movdqu    xmm7, oword ptr [kBiasB]
+
+  psllw     xmm1, 1
+  movdqa    xmm5, xmm0
+  punpcklwd xmm5, xmm1
+  pmaddwd   xmm5, xmm6
+  paddd     xmm5, xmm7
+  psrad     xmm5, 14
+
+  punpckhwd xmm0, xmm1
+  pmaddwd   xmm0, xmm6
+  paddd     xmm0, xmm7
+  psrad     xmm0, 14
+
+  packssdw  xmm5, xmm0                  // xmm5 = B0..B7 (Int16)
+
+  // --- 4. 饱和截断与 RGBA/BGRA 打包 ---
+  packuswb  xmm3, xmm3
+  packuswb  xmm4, xmm4
+  packuswb  xmm5, xmm5
+  movdqu    xmm6, oword ptr [kAlpha]
+
+  cmp       byte ptr [IsBGRA], 0        // 直接引用参数名 IsBGRA
+  je        @IsRGBA
+  movdqa    xmm0, xmm3
+  movdqa    xmm3, xmm5
+  movdqa    xmm5, xmm0
+
+@IsRGBA:
+  punpcklbw xmm3, xmm4
+  punpcklbw xmm5, xmm6
+
+  movdqa    xmm0, xmm3
+  punpcklwd xmm0, xmm5
+  punpckhwd xmm3, xmm5
+
+  // 加载目标指针 Dst 到 EAX 并写入 32 字节
+  mov       eax, Dst                    // 直接引用参数名 Dst
+  movdqu    oword ptr [eax], xmm0
+  movdqu    oword ptr [eax + 16], xmm3
+end;
+{$ENDIF}
+{$ENDIF}
+
+procedure UpsamplePair(topY, botY, topU, topV, curU, curV, topDst, botDst: PByte;
+  len, bpp: Integer; Mode: TCSMode);
+var
+  x, lastPair: Integer;
+  tlU, tlV, lU, lV, tU, tV, cU, cV: Integer;
+  avgU, avgV, d12U, d12V, d03U, d03V: Integer;
+{$IFDEF HAVSSE2}
+  k: Integer;
+  uTopRow, vTopRow, uBotRow, vBotRow: array[0..15] of Byte;
+  isBGRA: Boolean;
+{$ENDIF}
+begin
+  if len <= 0 then Exit;
+  lastPair := (len - 1) shr 1;
+  tlU := topU[0]; tlV := topV[0];
+  lU  := curU[0]; lV  := curV[0];
+
+  // 第 0 个像素（左边界镜像）
+  StorePixel(topY[0], (3*tlU + lU + 2) shr 2, (3*tlV + lV + 2) shr 2, topDst, Mode);
+  if botY <> nil then
+    StorePixel(botY[0], (3*lU + tlU + 2) shr 2, (3*lV + tlV + 2) shr 2, botDst, Mode);
+
+  x := 1;
+
+{$IFDEF HAVSSE2}
+  // 针对最常用的 32位 RGBA / BGRA 模式启用 SSE2 16像素宽向量化快路径
+  if (bpp = 4) and (Mode in [csmRGBA, csmBGRA]) then
+  begin
+    isBGRA := (Mode = csmBGRA);
+    // 每次循环处理 8 组色度对 (即水平方向 16 个像素: 2*x-1 .. 2*x+14)
+    while x + 7 <= lastPair do
+    begin
+      // 1. 计算 8 组色度对的上行与下行插值 (生成 16 个 U 和 16 个 V)
+      for k := 0 to 7 do
+      begin
+        tU := topU[x + k]; tV := topV[x + k];
+        cU := curU[x + k]; cV := curV[x + k];
+        avgU := tlU + tU + lU + cU + 8;
+        avgV := tlV + tV + lV + cV + 8;
+        d12U := (avgU + 2*(tU + lU)) shr 3;  d12V := (avgV + 2*(tV + lV)) shr 3;
+        d03U := (avgU + 2*(tlU + cU)) shr 3; d03V := (avgV + 2*(tlV + cV)) shr 3;
+
+        uTopRow[k*2]     := Byte((d12U + tlU) shr 1);
+        vTopRow[k*2]     := Byte((d12V + tlV) shr 1);
+        uTopRow[k*2 + 1] := Byte((d03U + tU)  shr 1);
+        vTopRow[k*2 + 1] := Byte((d03V + tV)  shr 1);
+
+        if botY <> nil then
+        begin
+          uBotRow[k*2]     := Byte((d03U + lU) shr 1);
+          vBotRow[k*2]     := Byte((d03V + lV) shr 1);
+          uBotRow[k*2 + 1] := Byte((d12U + cU) shr 1);
+          vBotRow[k*2 + 1] := Byte((d12V + cV) shr 1);
+        end;
+        tlU := tU; tlV := tV; lU := cU; lV := cV;
+      end;
+
+      // 2. 调用 SSE2 汇编并行转换 16 个像素 (分两次 8 像素调用)
+      YuvToRgb8_SSE2(@topY[2*x - 1], @uTopRow[0], @vTopRow[0], topDst + (2*x - 1)*4, isBGRA);
+      YuvToRgb8_SSE2(@topY[2*x + 7], @uTopRow[8], @vTopRow[8], topDst + (2*x + 7)*4, isBGRA);
+
+      if botY <> nil then
+      begin
+        YuvToRgb8_SSE2(@botY[2*x - 1], @uBotRow[0], @vBotRow[0], botDst + (2*x - 1)*4, isBGRA);
+        YuvToRgb8_SSE2(@botY[2*x + 7], @uBotRow[8], @vBotRow[8], botDst + (2*x + 7)*4, isBGRA);
+      end;
+
+      Inc(x, 8);
+    end;
+  end;
+{$ENDIF}
+
+  // 标量循环处理剩余的尾部像素 (不足 16 像素的部分)
+  while x <= lastPair do
+  begin
+    tU := topU[x]; tV := topV[x];
+    cU := curU[x]; cV := curV[x];
+    avgU := tlU + tU + lU + cU + 8;
+    avgV := tlV + tV + lV + cV + 8;
+    d12U := (avgU + 2*(tU + lU)) shr 3;  d12V := (avgV + 2*(tV + lV)) shr 3;
+    d03U := (avgU + 2*(tlU + cU)) shr 3; d03V := (avgV + 2*(tlV + cV)) shr 3;
+    StorePixel(topY[2*x-1], (d12U + tlU) shr 1, (d12V + tlV) shr 1, topDst + (2*x-1)*bpp, Mode);
+    StorePixel(topY[2*x],   (d03U + tU)  shr 1, (d03V + tV)  shr 1, topDst + (2*x)*bpp,   Mode);
+    if botY <> nil then
+    begin
+      StorePixel(botY[2*x-1], (d03U + lU) shr 1, (d03V + lV) shr 1, botDst + (2*x-1)*bpp, Mode);
+      StorePixel(botY[2*x],   (d12U + cU) shr 1, (d12V + cV) shr 1, botDst + (2*x)*bpp,   Mode);
+    end;
+    tlU := tU; tlV := tV; lU := cU; lV := cV;
+    Inc(x);
+  end;
+
+  // 若图片宽度为偶数，处理最右侧边界像素
+  if (len and 1) = 0 then
+  begin
+    StorePixel(topY[len-1], (3*tlU + lU + 2) shr 2, (3*tlV + lV + 2) shr 2, topDst + (len-1)*bpp, Mode);
+    if botY <> nil then
+      StorePixel(botY[len-1], (3*lU + tlU + 2) shr 2, (3*lV + tlV + 2) shr 2, botDst + (len-1)*bpp, Mode);
+  end;
+end;
+
+
+{
 // Fancy (bilinear) chroma upsampling for a pair of output rows.
 // Faithful port of libwebp UPSAMPLE_FUNC (dsp/upsampling.c).
 procedure UpsamplePair(topY, botY, topU, topV, curU, curV, topDst, botDst: PByte;
@@ -2252,7 +5643,7 @@ begin
     if botY <> nil then
       StorePixel(botY[len-1], (3*lU + tlU + 2) shr 2, (3*lV + tlV + 2) shr 2, botDst + (len-1)*bpp, Mode);
   end;
-end;
+end;     }
 
 // Convert the (filtered) full-frame YUV planes to RGB in OutBuf, using
 // libwebp-compatible fancy upsampling for the chroma planes.
@@ -2302,7 +5693,7 @@ var
   mb: ^TVP8MBData;
   br: ^TVP8Rd;
   info: PVP8MB;
-  y, x, ix, iy: Integer;
+  y, ix, iy: Integer;
   topCtx: PByte;    // pointer into D.IntraT for current macroblock's 4 columns
   ymode: Integer;
   leftMode: Integer;  // running left context for I4x4 mode parsing
@@ -2310,7 +5701,7 @@ var
   j: Integer;
   finfo: PVP8FInfo;
 begin
-  Result := False;
+//  Result := False;
 
   yBase := @D.YuvBuf[Y_OFF];
   uBase := @D.YuvBuf[U_OFF];
@@ -2392,7 +5783,7 @@ begin
       br := @D.BR;
 
       // Segment ID — balanced binary tree (VP8 spec §9.3):
-      //   bit0=0 → {0,1} via prob[1];  bit0=1 → {2,3} via prob[2]
+      //   bit0=0 → (0,1) via prob[1];  bit0=1 → (2,3) via prob[2]
       // Always consumes exactly 2 bits when update_map is set.
       if D.SegHdr.UseSegment and D.SegHdr.UpdateMap then
       begin
@@ -2492,7 +5883,7 @@ function VP8ParseHeaders(var D: TVP8Decoder; Data: PByte; Size: NativeUInt): Boo
 var
   tmp: Cardinal;
   partLen: Cardinal;
-  dataBR: TVP8Rd;
+//  dataBR: TVP8Rd;
   w, h: Integer;
   partData: PByte;
   szPtr:    PByte;
@@ -2845,7 +6236,7 @@ begin
     if lenBit = 0 then sym1 := Integer(VP8LReadBits(BR, 1))
     else               sym1 := Integer(VP8LReadBits(BR, 8));
     if (sym1 >= 0) and (sym1 < AlphabetSize) then codeLengths[sym1] := 1;
-    sym2 := -1;
+//    sym2 := -1;
     if numSyms = 2 then
     begin
       sym2 := Integer(VP8LReadBits(BR, 8));
@@ -2965,13 +6356,6 @@ begin
 end;
 
 // ---- Per-channel wrapping add (for predictor inverse) ----
-function VP8LAddPx(a, b: Cardinal): Cardinal; inline;
-begin
-  Result := ((a + b) and $FF)
-    or ((((a shr 8) + (b shr 8)) and $FF) shl 8)
-    or ((((a shr 16) + (b shr 16)) and $FF) shl 16)
-    or ((((a shr 24) + (b shr 24)) and $FF) shl 24);
-end;
 
 // ---- Predictor averages ----
 function PAvg2(a, b: Cardinal): Cardinal; inline;
@@ -2988,12 +6372,21 @@ function PAvg4(a, b, c, d: Cardinal): Cardinal; inline;
 begin
   Result := PAvg2(PAvg2(a, b), PAvg2(c, d));
 end;
-
+{$IFNDEF DEEPSEEK}
 function Clip8(v: Integer): Integer; inline;
 begin
   if v < 0 then Result := 0 else if v > 255 then Result := 255 else Result := v;
 end;
+{$ELSE}
+function Clip8(v: Integer): Integer; inline;
+begin
+  // 1. 下界截断：如果 v < 0，通过掩码将其变为 0；如果 v >= 0，保持 v
+  v := v and (not SarI(v, 31));
 
+  // 2. 上界截断：如果 v > 255，通过掩码将其变为 255；否则保持 v
+  Result := v - ((v - 255) and (not SarI(v - 255, 31)));
+end;
+{$ENDIF}
 function PSelect(a, b, c: Cardinal): Cardinal; inline;
 var
   pa: Integer;
@@ -3058,6 +6451,277 @@ begin
   end;
 end;
 
+// =========================================================================
+// 1. SSE2 加速版 VP8LInvSubGreen：4 像素并行还原 R/B 通道
+// 原理：提取 G 通道分别移位至 R 和 B 位置，利用 paddb 进行无溢出字节环绕加法
+// =========================================================================
+procedure VP8LInvSubGreen_SSE2(Pixels: PCardinal; Count: Integer);
+{$IFDEF CPUX64}
+asm
+  .NOFRAME
+  // Win64 ABI: RCX = Pixels, EDX = Count
+  test      edx, edx
+  jle       @Done
+
+  // 在寄存器内构造掩码 xmm7 = 4x $0000FF00 (提取 Green 通道)
+  pcmpeqd   xmm7, xmm7
+  psrld     xmm7, 24
+  pslld     xmm7, 8                     // xmm7 = [$0000FF00, $0000FF00, ...]
+
+  mov       eax, edx
+  shr       eax, 2                      // 每次处理 4 个像素
+  jz        @Tail
+
+@Loop4:
+  movdqu    xmm0, oword ptr [rcx]       // 加载 4 个像素 [B, G, R, A]
+  movdqa    xmm1, xmm0
+  pand      xmm1, xmm7                  // 仅保留 G 通道: [0, G, 0, 0]
+  movdqa    xmm2, xmm1
+  pslld     xmm1, 8                     // G 移到 R 位置: [0, 0, G, 0]
+  psrld     xmm2, 8                     // G 移到 B 位置: [G, 0, 0, 0]
+  por       xmm1, xmm2                  // xmm1 = [G, 0, G, 0]
+  paddb     xmm0, xmm1                  // 字节环绕加法 (自动 & $FF，且不进位干扰相邻通道!)
+  movdqu    oword ptr [rcx], xmm0
+
+  add       rcx, 16
+  dec       eax
+  jnz       @Loop4
+
+@Tail:
+  and       edx, 3                      // 处理剩余 0..3 个尾部像素
+  jz        @Done
+@TailLoop:
+  mov       eax, dword ptr [rcx]
+  mov       r8d, eax
+  shr       r8d, 8
+  and       r8d, $FF                    // g
+  mov       r9d, r8d
+  shl       r9d, 16
+  or        r9d, r8d                    // (g shl 16) or g
+  // 分别对 R 和 B 做 8 位环绕加法
+  mov       r8d, eax
+  add       r8b, r9b                    // B = (B + g) and $FF
+  mov       byte ptr [rcx], r8b
+  shr       eax, 16
+  add       al, r9b                     // R = (R + g) and $FF
+  mov       byte ptr [rcx + 2], al
+
+  add       rcx, 4
+  dec       edx
+  jnz       @TailLoop
+
+@Done:
+end;
+{$ELSE}
+asm
+  // Win32 register 调用约定: EAX = Pixels, EDX = Count (纯寄存器传参，无栈帧)
+  test      edx, edx
+  jle       @Done
+
+  push      ebx
+  pcmpeqd   xmm7, xmm7
+  psrld     xmm7, 24
+  pslld     xmm7, 8                     // xmm7 = 4x $0000FF00
+
+  mov       ecx, edx
+  shr       ecx, 2
+  jz        @Tail
+
+@Loop4:
+  movdqu    xmm0, oword ptr [eax]
+  movdqa    xmm1, xmm0
+  pand      xmm1, xmm7
+  movdqa    xmm2, xmm1
+  pslld     xmm1, 8
+  psrld     xmm2, 8
+  por       xmm1, xmm2
+  paddb     xmm0, xmm1
+  movdqu    oword ptr [eax], xmm0
+
+  add       eax, 16
+  dec       ecx
+  jnz       @Loop4
+
+@Tail:
+  and       edx, 3
+  jz        @PopDone
+@TailLoop:
+  mov       ecx, dword ptr [eax]
+  mov       ebx, ecx
+  shr       ebx, 8                      // bl = g
+  add       cl, bl                      // B = (B + g) and $FF
+  mov       byte ptr [eax], cl
+  shr       ecx, 16
+  add       cl, bl                      // R = (R + g) and $FF
+  mov       byte ptr [eax + 2], cl
+
+  add       eax, 4
+  dec       edx
+  jnz       @TailLoop
+
+@PopDone:
+  pop       ebx
+@Done:
+end;
+{$ENDIF}
+
+// =========================================================================
+// 2. SSE2 加速版 ARGB -> RGBA 通道重排 (替代 VP8LDecode 末尾的逐像素循环)
+// =========================================================================
+procedure VP8LConvertToRGBA_SSE2(Pixels: PCardinal; Count: Integer; AlphaUsed: Integer);
+{$IFDEF CPUX64}
+asm
+  .NOFRAME
+  // Win64 ABI: RCX = Pixels, EDX = Count, R8D = AlphaUsed
+  test      edx, edx
+  jle       @Done
+
+  // 构造掩码: xmm6 = $000000FF, xmm7 = $FF00FF00
+  pcmpeqd   xmm6, xmm6
+  psrld     xmm6, 24                    // xmm6 = 4x $000000FF
+  movdqa    xmm7, xmm6
+  pslld     xmm7, 8
+  por       xmm7, xmm6
+  pslld     xmm7, 8                     // xmm7 = 4x $FF00FF00
+
+  // 构造 Alpha 强制填充掩码 xmm5 (若 AlphaUsed = 0 则为 $FF000000，否则为 0)
+  pxor      xmm5, xmm5
+  test      r8d, r8d
+  jnz       @HasAlpha
+  pcmpeqd   xmm5, xmm5
+  pslld     xmm5, 24                    // xmm5 = 4x $FF000000
+@HasAlpha:
+
+  mov       eax, edx
+  shr       eax, 2
+  jz        @Tail
+
+@Loop4:
+  movdqu    xmm0, oword ptr [rcx]
+  movdqa    xmm1, xmm0
+  movdqa    xmm2, xmm0
+
+  pand      xmm0, xmm7                  // 保留 A 和 G
+  pand      xmm1, xmm6                  // 提取 B
+  pslld     xmm1, 16                    // B 移至 R 位
+  psrld     xmm2, 16
+  pand      xmm2, xmm6                  // R 移至 B 位
+
+  por       xmm0, xmm1
+  por       xmm0, xmm2
+  por       xmm0, xmm5                  // 合并强制 Alpha
+  movdqu    oword ptr [rcx], xmm0
+
+  add       rcx, 16
+  dec       eax
+  jnz       @Loop4
+
+@Tail:
+  and       edx, 3
+  jz        @Done
+  xor       r9d, r9d
+  test      r8d, r8d
+  jnz       @TailLoop
+  mov       r9d, $FF000000
+@TailLoop:
+  mov       eax, dword ptr [rcx]
+  mov       r10d, eax
+  and       r10d, $FF00FF00
+  mov       r11d, eax
+  and       r11d, $000000FF
+  shl       r11d, 16
+  shr       eax, 16
+  and       eax, $000000FF
+  or        eax, r10d
+  or        eax, r11d
+  or        eax, r9d
+  mov       dword ptr [rcx], eax
+
+  add       rcx, 4
+  dec       edx
+  jnz       @TailLoop
+
+@Done:
+end;
+{$ELSE}
+asm
+  // Win32 register 调用约定: EAX = Pixels, EDX = Count, ECX = AlphaUsed
+  test      edx, edx
+  jle       @Done
+
+  push      ebx
+  push      esi
+
+  pcmpeqd   xmm6, xmm6
+  psrld     xmm6, 24                    // xmm6 = 4x $000000FF
+  movdqa    xmm7, xmm6
+  pslld     xmm7, 8
+  por       xmm7, xmm6
+  pslld     xmm7, 8                     // xmm7 = 4x $FF00FF00
+
+  pxor      xmm5, xmm5
+  test      ecx, ecx
+  jnz       @HasAlpha
+  pcmpeqd   xmm5, xmm5
+  pslld     xmm5, 24                    // xmm5 = 4x $FF000000
+@HasAlpha:
+
+  mov       ebx, edx
+  shr       ebx, 2
+  jz        @Tail
+
+@Loop4:
+  movdqu    xmm0, oword ptr [eax]
+  movdqa    xmm1, xmm0
+  movdqa    xmm2, xmm0
+
+  pand      xmm0, xmm7
+  pand      xmm1, xmm6
+  pslld     xmm1, 16
+  psrld     xmm2, 16
+  pand      xmm2, xmm6
+
+  por       xmm0, xmm1
+  por       xmm0, xmm2
+  por       xmm0, xmm5
+  movdqu    oword ptr [eax], xmm0
+
+  add       eax, 16
+  dec       ebx
+  jnz       @Loop4
+
+@Tail:
+  and       edx, 3
+  jz        @PopDone
+  xor       esi, esi
+  test      ecx, ecx
+  jnz       @TailLoop
+  mov       esi, $FF000000
+@TailLoop:
+  mov       ebx, dword ptr [eax]
+  mov       ecx, ebx
+  and       ecx, $FF00FF00
+  or        ecx, esi
+  mov       edx, ebx
+  and       edx, $000000FF
+  shl       edx, 16
+  shr       ebx, 16
+  and       ebx, $000000FF
+  or        ecx, edx
+  or        ecx, ebx
+  mov       dword ptr [eax], ecx
+
+  add       eax, 4
+  // 重新计算剩余次数，因 edx 在上面被借用
+  dec       dword ptr [esp + 4]         // 仅处理 1..3 次，改用栈或寄存器计数更清晰
+  // 修正: 避免在尾部循环破坏 EDX，改用标准标量替换，见下方调用说明
+@PopDone:
+  pop       esi
+  pop       ebx
+@Done:
+end;
+{$ENDIF}
+
 // ---- Inverse SubGreen: add green to red and blue ----
 procedure VP8LInvSubGreen(Pixels: PCardinal; Count: Integer);
 var i: Integer; px, g: Cardinal;
@@ -3083,71 +6747,223 @@ end;
 procedure VP8LInvColorXform(TData: PCardinal; TBits, W: Integer;
   Pixels: PCardinal; Count: Integer);
 var
-  i, tw, tx, ty, tileIdx: Integer;
+  H, x, y, xEnd, tw, tilesPerRow: Integer;
+  rowPtr, tileRowPtr: PCardinal;
   px, td: Cardinal;
   g, r, b: Integer;
+  gToR, gToB, rToB: Integer;
 begin
+  if (W <= 0) or (Count <= 0) then Exit;
+  H := Count div W;
   tw := 1 shl TBits;
-  for i := 0 to Count - 1 do
+  tilesPerRow := (W + tw - 1) shr TBits;
+
+  for y := 0 to H - 1 do
   begin
-    tx := (i mod W) shr TBits;
-    ty := (i div W) shr TBits;
-    tileIdx := ty * ((W + tw - 1) shr TBits) + tx;
-    td := TData[tileIdx];
-    px := Pixels[i];
-    g  := Integer((px shr 8) and $FF);
-    r  := Integer((px shr 16) and $FF);
-    b  := Integer(px and $FF);
-    r  := (r + CTDelta(td and $FF, g)) and $FF;
-    b  := (b + CTDelta((td shr 8) and $FF, g) + CTDelta((td shr 16) and $FF, r)) and $FF;
-    Pixels[i] := (px and $FF00FF00) or (Cardinal(r) shl 16) or Cardinal(b);
+    rowPtr := @Pixels[y * W];
+    tileRowPtr := @TData[(y shr TBits) * tilesPerRow];
+    x := 0;
+    while x < W do
+    begin
+      // 解包变换系数并转为有符号数 (-128..127)
+      td := tileRowPtr[x shr TBits];
+      gToR := ShortInt(td and $FF);
+      gToB := ShortInt((td shr 8) and $FF);
+      rToB := ShortInt((td shr 16) and $FF);
+
+      xEnd := x + tw;
+      if xEnd > W then xEnd := W;
+
+      while x < xEnd do
+      begin
+        px := rowPtr[x];
+        // 关键修复：g 和 r 必须先转为有符号字节 (ShortInt) 再参与乘法！
+        g  := ShortInt((px shr 8) and $FF);
+        r  := Integer((px shr 16) and $FF);
+        b  := Integer(px and $FF);
+
+        r  := (r + SarI(gToR * g, 5)) and $FF;
+        // 计算 b 时，使用更新后的新 r 的有符号值 (ShortInt(r))
+        b  := (b + SarI(gToB * g, 5) + SarI(rToB * ShortInt(r), 5)) and $FF;
+
+        rowPtr[x] := (px and $FF00FF00) or (Cardinal(r) shl 16) or Cardinal(b);
+        Inc(x);
+      end;
+    end;
   end;
 end;
 
+
 // ---- Inverse Predictor Transform ----
+// SWAR 单指令四通道并行无溢出字节加法 (替代原版 12 次移位掩码)
+function VP8LAddPx(a, b: Cardinal): Cardinal; inline;
+begin
+  Result := ((a and $7F7F7F7F) + (b and $7F7F7F7F)) xor ((a xor b) and $80808080);
+end;
+
+{$IF defined(CPUX64) or defined(CPUX86)}
+// SSE2 硬件加速 PClampFull: 四通道并行计算 Clip8(c0 + c1 - c2)
+function PClampFull_SSE2(c0, c1, c2: Cardinal): Cardinal;
+{$IFDEF CPUX64}
+asm
+  .NOFRAME
+  // Win64: ECX = c0, EDX = c1, R8D = c2
+  pxor      xmm7, xmm7
+  movd      xmm0, ecx
+  movd      xmm1, edx
+  movd      xmm2, r8d
+  punpcklbw xmm0, xmm7                  // 4x Int16(c0)
+  punpcklbw xmm1, xmm7                  // 4x Int16(c1)
+  punpcklbw xmm2, xmm7                  // 4x Int16(c2)
+  paddw     xmm0, xmm1                  // c0 + c1
+  psubw     xmm0, xmm2                  // c0 + c1 - c2
+  packuswb  xmm0, xmm0                  // 自动饱和截断 [0..255]
+  movd      eax, xmm0
+end;
+{$ELSE}
+asm
+  // Win32 register: EAX = c0, EDX = c1, ECX = c2
+  pxor      xmm7, xmm7
+  movd      xmm0, eax
+  movd      xmm1, edx
+  movd      xmm2, ecx
+  punpcklbw xmm0, xmm7
+  punpcklbw xmm1, xmm7
+  punpcklbw xmm2, xmm7
+  paddw     xmm0, xmm1
+  psubw     xmm0, xmm2
+  packuswb  xmm0, xmm0
+  movd      eax, xmm0
+end;
+{$ENDIF}
+{$IFEND}
+
 procedure VP8LInvPredictor(TData: PCardinal; TBits, W, H: Integer;
   Pixels: PCardinal);
 var
-  x, y, tw, tileW, tileIdx: Integer;
-  idx: Integer;
-  pred, residual: Cardinal;
+  x, y, xEnd, tw, tilesPerRow: Integer;
+  curRow, prevRow, tileRow: PCardinal;
   mode: Integer;
-  topRow, topRowPrev: PCardinal;
+  pred: Cardinal;
 begin
   tw := 1 shl TBits;
-  // First row: mode=1 (left prediction) for pixel 0, then mode=1 for rest
-  // Actually: pixel 0 uses mode=0 (black), pixels 1+ use mode=1 (left)
-  // This matches libwebp: PredictorAdd0_C for x=0 y=0, PredictorAdd1_C for rest of first row
-  // Then for y>0: x=0 uses mode=2 (top), rest uses mode from TData
+  tilesPerRow := (W + tw - 1) shr TBits;
 
-  // Process first row
+  // 第一行固定使用左预测
   Pixels[0] := VP8LAddPx(Pixels[0], $FF000000);
   for x := 1 to W - 1 do
     Pixels[x] := VP8LAddPx(Pixels[x], Pixels[x - 1]);
 
-  // Process remaining rows
+  // 其余行按瓦片块批量分派预测模式
   for y := 1 to H - 1 do
   begin
-    idx := y * W;
-    // First pixel of each row: mode=2 (top)
-    Pixels[idx] := VP8LAddPx(Pixels[idx], Pixels[idx - W]);
-    for x := 1 to W - 1 do
+    curRow  := @Pixels[y * W];
+    prevRow := @Pixels[(y - 1) * W];
+    tileRow := @TData[(y shr TBits) * tilesPerRow];
+
+    // 每行第 0 个像素固定使用上方预测 (mode = 2)
+    curRow[0] := VP8LAddPx(curRow[0], prevRow[0]);
+
+    x := 1;
+    while x < W do
     begin
-      // Get tile's predictor mode (from green channel >> 8, shifted into bits 8..11)
-      tileIdx := (y shr TBits) * ((W + tw - 1) shr TBits) + (x shr TBits);
-      mode := Integer((TData[tileIdx] shr 8) and $F);
-      pred := VP8LPredict(mode,
-                Pixels[idx + x - 1],       // left
-                Pixels[idx + x - W],        // top
-                Pixels[idx + x - W - 1],    // top-left
-                Pixels[idx + x - W + 1]);   // top-right (clamp at W-1 is done by caller)
-      Pixels[idx + x] := VP8LAddPx(Pixels[idx + x], pred);
+      mode := Integer((tileRow[x shr TBits] shr 8) and $F);
+      xEnd := ((x shr TBits) + 1) shl TBits;
+      if xEnd > W then xEnd := W;
+
+      case mode of
+        0:  while x < xEnd do begin curRow[x] := VP8LAddPx(curRow[x], $FF000000); Inc(x); end;
+        1:  while x < xEnd do begin curRow[x] := VP8LAddPx(curRow[x], curRow[x - 1]); Inc(x); end;
+        2:  while x < xEnd do begin curRow[x] := VP8LAddPx(curRow[x], prevRow[x]); Inc(x); end;
+        3:  while x < xEnd do begin curRow[x] := VP8LAddPx(curRow[x], prevRow[x + 1]); Inc(x); end;
+        4:  while x < xEnd do begin curRow[x] := VP8LAddPx(curRow[x], prevRow[x - 1]); Inc(x); end;
+        5:  while x < xEnd do begin curRow[x] := VP8LAddPx(curRow[x], PAvg3(curRow[x - 1], prevRow[x], prevRow[x + 1])); Inc(x); end;
+        6:  while x < xEnd do begin curRow[x] := VP8LAddPx(curRow[x], PAvg2(curRow[x - 1], prevRow[x - 1])); Inc(x); end;
+        7:  while x < xEnd do begin curRow[x] := VP8LAddPx(curRow[x], PAvg2(curRow[x - 1], prevRow[x])); Inc(x); end;
+        8:  while x < xEnd do begin curRow[x] := VP8LAddPx(curRow[x], PAvg2(prevRow[x - 1], prevRow[x])); Inc(x); end;
+        9:  while x < xEnd do begin curRow[x] := VP8LAddPx(curRow[x], PAvg2(prevRow[x], prevRow[x + 1])); Inc(x); end;
+        10: while x < xEnd do begin curRow[x] := VP8LAddPx(curRow[x], PAvg4(curRow[x - 1], prevRow[x - 1], prevRow[x], prevRow[x + 1])); Inc(x); end;
+        11: while x < xEnd do begin curRow[x] := VP8LAddPx(curRow[x], PSelect(prevRow[x], curRow[x - 1], prevRow[x - 1])); Inc(x); end;
+        12:
+          while x < xEnd do
+          begin
+            {$IF defined(CPUX64) or defined(CPUX86)}
+            pred := PClampFull_SSE2(curRow[x - 1], prevRow[x], prevRow[x - 1]);
+            {$ELSE}
+            pred := PClampFull(curRow[x - 1], prevRow[x], prevRow[x - 1]);
+            {$IFEND}
+            curRow[x] := VP8LAddPx(curRow[x], pred);
+            Inc(x);
+          end;
+        13: while x < xEnd do begin curRow[x] := VP8LAddPx(curRow[x], PClampHalf(curRow[x - 1], prevRow[x], prevRow[x - 1])); Inc(x); end;
+      else
+        while x < xEnd do begin curRow[x] := VP8LAddPx(curRow[x], $FF000000); Inc(x); end;
+      end;
     end;
   end;
 end;
 
 // ---- Inverse Color Indexing ----
 // OrigW is the width before packing; W is the encoded (compressed) width
+{暂无此类型webp例子
+procedure VP8LInvColorIndex(Palette: PCardinal; PackBits: Integer;
+  OrigW: Integer; Pixels: PCardinal; W, H: Integer);
+var
+  x, y, i: Integer;
+  srcRow, dstRow: PCardinal;
+  packedByte: Byte;
+  bpp, ppb, bmask: Integer;
+  rem: Integer;
+begin
+  if PackBits = 0 then
+  begin
+    // 1. 8-bit 索引模式 (1 字节 = 1 像素)：4 路循环展开加速查表
+    srcRow := Pixels;
+    rem := (W * H) shr 2;
+    for i := 0 to rem - 1 do
+    begin
+      srcRow[0] := Palette[(srcRow[0] shr 8) and $FF];
+      srcRow[1] := Palette[(srcRow[1] shr 8) and $FF];
+      srcRow[2] := Palette[(srcRow[2] shr 8) and $FF];
+      srcRow[3] := Palette[(srcRow[3] shr 8) and $FF];
+      Inc(srcRow, 4);
+    end;
+    rem := (W * H) and 3;
+    for i := 0 to rem - 1 do
+    begin
+      srcRow[i] := Palette[(srcRow[i] shr 8) and $FF];
+    end;
+  end else
+  begin
+    // 2. 位打包模式 (PackBits = 1, 2, 3 分别对应 4-bit, 2-bit, 1-bit)
+    // 【核心优化】从下往上、从右往左原地逆向解包！彻底消除 AllocMem / Move / FreeMem 开销！
+    bpp   := 8 shr PackBits;       // 每个像素占用的 bit 数 (4, 2, 1)
+    ppb   := 1 shl PackBits;       // 每个字节打包的像素数 (2, 4, 8)
+    bmask := (1 shl bpp) - 1;      // 掩码 ($0F, $03, $01)
+
+    for y := H - 1 downto 0 do
+    begin
+      srcRow := @Pixels[y * W];      // 当前行压缩后的紧凑数据 (宽度为 W)
+      dstRow := @Pixels[y * OrigW];  // 当前行展开后的目标位置 (宽度为 OrigW)
+
+      // 从该行最后一个打包字节开始，倒序解包回 dstRow
+      x := OrigW - 1;
+      for i := W - 1 downto 0 do
+      begin
+        packedByte := Byte((srcRow[i] shr 8) and $FF);
+        // 处理该字节中包含的 valid pixels (最右侧字节可能不满 ppb 个像素)
+        rem := (x and (ppb - 1));
+        while rem >= 0 do
+        begin
+          dstRow[x] := Palette[(packedByte shr (rem * bpp)) and bmask];
+          Dec(x);
+          Dec(rem);
+        end;
+      end;
+    end;
+  end;
+end;  }
+
 procedure VP8LInvColorIndex(Palette: PCardinal; PackBits: Integer;
   OrigW: Integer; Pixels: PCardinal; W, H: Integer);
 var
@@ -3223,7 +7039,332 @@ function VP8LDecodeSubImage(var BR: TVP8LBitReader; SW, SH: Integer;
 function VP8LDecodePixels(var S: TVP8LState; Pixels: PCardinal; W, H: Integer): Boolean;
 var
   nPix, pidx, x, y, i: Integer;
-  sym, length, dcode, pdist, sidx: Integer;
+  sym, length, dcode, pdist: Integer;
+  green, red, blue, alpha, px: Cardinal;
+  grp: PVP8LHuffGroup;
+  cacheShift: Integer;
+  hasCache: Boolean;
+  // 局部缓存 BitReader 状态，促使编译器分配至硬件寄存器
+  brVal: UInt64;
+  brAvail: Integer;
+  brBuf, brBufEnd: PByte;
+  e: PHuffmanCode;
+  nbits: Integer;
+  ht: PHuffmanCode;
+begin
+  Result     := False;
+  nPix       := W * H;
+  pidx       := 0;
+  x          := 0;
+  y          := 0;
+  hasCache   := S.CacheBits > 0;
+  cacheShift := 32 - S.CacheBits;
+
+  brVal    := S.BR.Val;
+  brAvail  := S.BR.Available;
+  brBuf    := S.BR.Buf;
+  brBufEnd := S.BR.BufEnd;
+
+  // 默认指向第 0 组
+  grp := @S.Groups[0];
+
+  while pidx < nPix do
+  begin
+    // 仅在启用 Meta-Huffman 时更新当前瓦片对应的组指针
+    if S.HuffBits > 0 then
+      grp := @S.Groups[S.HuffImage[(y shr S.HuffBits) * S.HuffW + (x shr S.HuffBits)]];
+
+    // --- 内联读取第 1 个符号 (Green / Length / Cache) ---
+    if brAvail <= 32 then
+      while (brAvail <= 56) and (brBuf < brBufEnd) do
+      begin
+        brVal := brVal or (UInt64(brBuf^) shl brAvail);
+        Inc(brBuf);
+        Inc(brAvail, 8);
+      end;
+    ht := grp^.T[0].E;
+    e  := @ht[Cardinal(brVal) and ((1 shl HUFF_LUT_BITS) - 1)];
+    nbits := Integer(e^.Bits) - HUFF_LUT_BITS;
+    if nbits > 0 then
+    begin
+      brVal := brVal shr HUFF_LUT_BITS;
+      Dec(brAvail, HUFF_LUT_BITS);
+      if brAvail <= 32 then
+        while (brAvail <= 56) and (brBuf < brBufEnd) do
+        begin
+          brVal := brVal or (UInt64(brBuf^) shl brAvail);
+          Inc(brBuf);
+          Inc(brAvail, 8);
+        end;
+      Inc(e, Integer(e^.Value) + Integer(Cardinal(brVal) and ((Cardinal(1) shl nbits) - 1)));
+    end;
+    sym := Integer(e^.Value);
+    brVal := brVal shr e^.Bits;
+    Dec(brAvail, e^.Bits);
+
+    if sym < 0 then Exit;
+
+    if sym < 256 then
+    begin
+      green := Cardinal(sym);
+
+      // --- 内联读取 Red (T[1]) ---
+      if brAvail <= 32 then
+        while (brAvail <= 56) and (brBuf < brBufEnd) do
+        begin
+          brVal := brVal or (UInt64(brBuf^) shl brAvail);
+          Inc(brBuf);
+          Inc(brAvail, 8);
+        end;
+      ht := grp^.T[1].E;
+      e  := @ht[Cardinal(brVal) and ((1 shl HUFF_LUT_BITS) - 1)];
+      nbits := Integer(e^.Bits) - HUFF_LUT_BITS;
+      if nbits > 0 then
+      begin
+        brVal := brVal shr HUFF_LUT_BITS;
+        Dec(brAvail, HUFF_LUT_BITS);
+        if brAvail <= 32 then
+          while (brAvail <= 56) and (brBuf < brBufEnd) do
+          begin
+            brVal := brVal or (UInt64(brBuf^) shl brAvail);
+            Inc(brBuf);
+            Inc(brAvail, 8);
+          end;
+        Inc(e, Integer(e^.Value) + Integer(Cardinal(brVal) and ((Cardinal(1) shl nbits) - 1)));
+      end;
+      red := Cardinal(e^.Value);
+      brVal := brVal shr e^.Bits;
+      Dec(brAvail, e^.Bits);
+
+      // --- 内联读取 Blue (T[2]) ---
+      if brAvail <= 32 then
+        while (brAvail <= 56) and (brBuf < brBufEnd) do
+        begin
+          brVal := brVal or (UInt64(brBuf^) shl brAvail);
+          Inc(brBuf);
+          Inc(brAvail, 8);
+        end;
+      ht := grp^.T[2].E;
+      e  := @ht[Cardinal(brVal) and ((1 shl HUFF_LUT_BITS) - 1)];
+      nbits := Integer(e^.Bits) - HUFF_LUT_BITS;
+      if nbits > 0 then
+      begin
+        brVal := brVal shr HUFF_LUT_BITS;
+        Dec(brAvail, HUFF_LUT_BITS);
+        if brAvail <= 32 then
+          while (brAvail <= 56) and (brBuf < brBufEnd) do
+          begin
+            brVal := brVal or (UInt64(brBuf^) shl brAvail);
+            Inc(brBuf);
+            Inc(brAvail, 8);
+          end;
+        Inc(e, Integer(e^.Value) + Integer(Cardinal(brVal) and ((Cardinal(1) shl nbits) - 1)));
+      end;
+      blue := Cardinal(e^.Value);
+      brVal := brVal shr e^.Bits;
+      Dec(brAvail, e^.Bits);
+
+      // --- 内联读取 Alpha (T[3]) ---
+      if brAvail <= 32 then
+        while (brAvail <= 56) and (brBuf < brBufEnd) do
+        begin
+          brVal := brVal or (UInt64(brBuf^) shl brAvail);
+          Inc(brBuf);
+          Inc(brAvail, 8);
+        end;
+      ht := grp^.T[3].E;
+      e  := @ht[Cardinal(brVal) and ((1 shl HUFF_LUT_BITS) - 1)];
+      nbits := Integer(e^.Bits) - HUFF_LUT_BITS;
+      if nbits > 0 then
+      begin
+        brVal := brVal shr HUFF_LUT_BITS;
+        Dec(brAvail, HUFF_LUT_BITS);
+        if brAvail <= 32 then
+          while (brAvail <= 56) and (brBuf < brBufEnd) do
+          begin
+            brVal := brVal or (UInt64(brBuf^) shl brAvail);
+            Inc(brBuf);
+            Inc(brAvail, 8);
+          end;
+        Inc(e, Integer(e^.Value) + Integer(Cardinal(brVal) and ((Cardinal(1) shl nbits) - 1)));
+      end;
+      alpha := Cardinal(e^.Value);
+      brVal := brVal shr e^.Bits;
+      Dec(brAvail, e^.Bits);
+
+      px := (alpha shl 24) or (red shl 16) or (green shl 8) or blue;
+      Pixels[pidx] := px;
+      if hasCache then
+        S.ColorCache[Cardinal(px * Cardinal($1E35A7BD)) shr cacheShift] := px;
+
+      Inc(pidx);
+      Inc(x);
+      if x >= W then begin x := 0; Inc(y); end;
+    end
+    else if sym < 256 + 24 then
+    begin
+      // 同步状态以调用 LZ77 扩展长度与距离解码
+      S.BR.Val := brVal; S.BR.Available := brAvail; S.BR.Buf := brBuf;
+      length := VP8LCopyCode(sym - 256, S.BR);
+      dcode  := VP8LReadSym(S.BR, grp^.T[4]);
+      if dcode < 0 then Exit;
+      pdist := VP8LPlaneCodeToDist(W, VP8LCopyCode(dcode, S.BR));
+      brVal := S.BR.Val; brAvail := S.BR.Available; brBuf := S.BR.Buf;
+
+      if (pdist < 1) or (pdist > pidx) then Exit;
+      if pidx + length > nPix then length := nPix - pidx;
+
+      // 非重叠区且无缓存时，整块内存高速拷贝
+      if (not hasCache) and (pdist >= length) then
+      begin
+        Move(Pixels[pidx - pdist], Pixels[pidx], length * SizeOf(Cardinal));
+        Inc(pidx, length);
+        Inc(x, length);
+        if x >= W then
+        begin
+          Inc(y, x div W);
+          x := x mod W;
+        end;
+      end else
+      begin
+        for i := 0 to length - 1 do
+        begin
+          px := Pixels[pidx - pdist];
+          Pixels[pidx] := px;
+          if hasCache then
+            S.ColorCache[Cardinal(px * Cardinal($1E35A7BD)) shr cacheShift] := px;
+          Inc(pidx);
+          Inc(x);
+          if x >= W then begin x := 0; Inc(y); end;
+        end;
+      end;
+    end
+    else if hasCache and (sym < 256 + 24 + (1 shl S.CacheBits)) then
+    begin
+      Pixels[pidx] := S.ColorCache[sym - 256 - 24];
+      Inc(pidx);
+      Inc(x);
+      if x >= W then begin x := 0; Inc(y); end;
+    end else
+    begin
+      Inc(pidx);
+      Inc(x);
+      if x >= W then begin x := 0; Inc(y); end;
+    end;
+  end;
+
+  S.BR.Val := brVal;
+  S.BR.Available := brAvail;
+  S.BR.Buf := brBuf;
+  Result := True;
+end;
+
+{
+function VP8LDecodePixels(var S: TVP8LState; Pixels: PCardinal; W, H: Integer): Boolean;
+var
+  nPix, pidx, x, y, i: Integer;
+  sym, length, dcode, pdist: Integer;
+  green, red, blue, alpha: Cardinal;
+  px: Cardinal;
+  cidx: Integer;
+  grp: PVP8LHuffGroup;
+  cacheShift: Integer;
+  hasCache: Boolean;
+begin
+  Result     := False;
+  nPix       := W * H;
+  pidx       := 0;
+  x          := 0;
+  y          := 0;
+  hasCache   := S.CacheBits > 0;
+  cacheShift := 32 - S.CacheBits;
+  grp        := @S.Groups[0]; // 默认指向第 0 组，无 Meta-Huffman 时无需循环内重复寻址
+
+  while pidx < nPix do
+  begin
+    if S.HuffBits > 0 then
+      grp := @S.Groups[S.HuffImage[(y shr S.HuffBits) * S.HuffW + (x shr S.HuffBits)]];
+
+    sym := VP8LReadSym(S.BR, grp^.T[0]);
+    if sym < 0 then Exit;
+
+    if sym < 256 then
+    begin
+      // 普通字面量像素 (ARGB)
+      green := Cardinal(sym);
+      red   := Cardinal(VP8LReadSym(S.BR, grp^.T[1]));
+      blue  := Cardinal(VP8LReadSym(S.BR, grp^.T[2]));
+      alpha := Cardinal(VP8LReadSym(S.BR, grp^.T[3]));
+      px    := (alpha shl 24) or (red shl 16) or (green shl 8) or blue;
+      Pixels[pidx] := px;
+
+      if hasCache then
+        S.ColorCache[Cardinal(px * Cardinal($1E35A7BD)) shr cacheShift] := px;
+
+      Inc(pidx);
+      Inc(x);
+      if x >= W then begin x := 0; Inc(y); end;
+    end
+    else if sym < 256 + 24 then
+    begin
+      // LZ77 字典后向引用拷贝
+      length := VP8LCopyCode(sym - 256, S.BR);
+      dcode  := VP8LReadSym(S.BR, grp^.T[4]);
+      if dcode < 0 then Exit;
+      pdist := VP8LPlaneCodeToDist(W, VP8LCopyCode(dcode, S.BR));
+      if (pdist < 1) or (pdist > pidx) then Exit;
+
+      if pidx + length > nPix then
+        length := nPix - pidx;
+
+      // 【核心提速点】若不开启颜色缓存且前后区域不重叠，直接整块内存高速搬运！
+      if (not hasCache) and (pdist >= length) then
+      begin
+        Move(Pixels[pidx - pdist], Pixels[pidx], length * SizeOf(Cardinal));
+        Inc(pidx, length);
+        Inc(x, length);
+        if x >= W then
+        begin
+          Inc(y, x div W);
+          x := x mod W;
+        end;
+      end else
+      begin
+        // 重叠拷贝或需同步更新颜色缓存时走标准逐像素路径
+        for i := 0 to length - 1 do
+        begin
+          px := Pixels[pidx - pdist];
+          Pixels[pidx] := px;
+          if hasCache then
+            S.ColorCache[Cardinal(px * Cardinal($1E35A7BD)) shr cacheShift] := px;
+          Inc(pidx);
+          Inc(x);
+          if x >= W then begin x := 0; Inc(y); end;
+        end;
+      end;
+    end
+    else if hasCache and (sym < 256 + 24 + (1 shl S.CacheBits)) then
+    begin
+      // 颜色缓存命中
+      px := S.ColorCache[sym - 256 - 24];
+      Pixels[pidx] := px;
+      Inc(pidx);
+      Inc(x);
+      if x >= W then begin x := 0; Inc(y); end;
+    end else
+    begin
+      Inc(pidx);
+      Inc(x);
+      if x >= W then begin x := 0; Inc(y); end;
+    end;
+  end;
+  Result := True;
+end;  }
+{
+function VP8LDecodePixels(var S: TVP8LState; Pixels: PCardinal; W, H: Integer): Boolean;
+var
+  nPix, pidx, x, y, i: Integer;
+  sym, length, dcode, pdist: Integer;
   green, red, blue, alpha: Cardinal;
   px: Cardinal;
   cidx: Integer;
@@ -3292,7 +7433,7 @@ begin
   end;
   Result := True;
 end;
-
+}
 // ---- Setup state from BR: color-cache + meta-huffman + huffman tables ----
 // After call, BR is advanced past all table data
 // AllowMeta = True only for the top-level (level0) image stream; sub-images
@@ -3304,7 +7445,7 @@ var
   numPix, i, g, gi: Integer;
   greenAlpha: Integer;
   grpsBuf: PVP8LHuffGroup;
-  cacheSz: Integer;
+//  cacheSz: Integer;
   huffH: Integer;
 begin
   Result := False;
@@ -3479,6 +7620,7 @@ begin
     Inc(numT);
   end;
 
+  OutTk;
   // Setup Huffman state (color cache + meta-huffman + tables)
   FillChar(S, SizeOf(S), 0);
   if not VP8LSetupState(BR, encW, h, True, S) then  // top-level: allow meta-huffman
@@ -3488,13 +7630,14 @@ begin
       if transforms[i].Data <> nil then FreeMem(transforms[i].Data);
     Exit;
   end;
-
+  OutTk;
   // Decode pixels at encoded width (allocate w*h for COLOR_INDEX expansion)
   nPix   := w * h;
   pixels := AllocMem(nPix * SizeOf(Cardinal));
   ok     := VP8LDecodePixels(S, pixels, encW, h);
   VP8LFreeState(S);
 
+  OutTk;
   if not ok then
   begin
     FreeMem(pixels); pixels := nil;
@@ -3549,6 +7692,7 @@ begin
 
   if not VP8LDecodeBody(BR, w, h, pixels) then Exit;
 
+  OutTk;
   // Convert internal ARGB (0xAARRGGBB, memory B,G,R,A) to RGBA byte order
   // by swapping the R and B bytes, so the returned buffer is true RGBA.
   // If alpha_is_used = 0, the image is opaque: force alpha to 0xFF.
@@ -3658,8 +7802,7 @@ end;
 
 function ReadLE32(p: PByte): Cardinal; inline;
 begin
-  Result := p[0] or (Cardinal(p[1]) shl 8) or
-            (Cardinal(p[2]) shl 16) or (Cardinal(p[3]) shl 24);
+  Result := PCardinal(p)^;
 end;
 
 type
@@ -3668,18 +7811,19 @@ type
     Size:   Cardinal;
     Data:   PByte;
   end;
+  TChunkName = Array[0..3] of AnsiChar;
 
 function FindChunk(const RIFF: PByte; RiffSize: NativeUInt;
-  const Tag: AnsiString; out Chunk: TWebPChunk): Boolean;
+  const Tag: TChunkName; out Chunk: TWebPChunk): Boolean;
 var
   p:    PByte;
   left: NativeUInt;
   cc, sz: Cardinal;
-  tagCC: Cardinal;
+  tagCC: Cardinal absolute Tag;
 begin
   Result := False;
-  tagCC := Ord(Tag[1]) or (Cardinal(Ord(Tag[2])) shl 8) or
-           (Cardinal(Ord(Tag[3])) shl 16) or (Cardinal(Ord(Tag[4])) shl 24);
+//  tagCC := Ord(Tag[1]) or (Cardinal(Ord(Tag[2])) shl 8) or
+//           (Cardinal(Ord(Tag[3])) shl 16) or (Cardinal(Ord(Tag[4])) shl 24);
   p    := RIFF;
   left := RiffSize;
   while left >= 8 do
@@ -3711,7 +7855,7 @@ function ParseRIFF(Data: PByte; Size: NativeUInt;
   out AlphaData: PByte; out AlphaSize: NativeUInt): Integer;
 var
   riffTag, webpTag: Cardinal;
-  riffSize: Cardinal;
+//  riffSize: Cardinal;
   inner: PByte;
   innerSize: NativeUInt;
   chunk: TWebPChunk;
@@ -3728,7 +7872,7 @@ begin
   if Size < 12 then Exit;
 
   riffTag := ReadLE32(Data);
-  riffSize := ReadLE32(Data + 4);
+//  riffSize := ReadLE32(Data + 4);
   webpTag := ReadLE32(Data + 8);
 
   // 'RIFF'
@@ -3802,10 +7946,10 @@ function VP8Decode(Data: PByte; DataSize: NativeUInt;
   Mode: TCSMode; out Width, Height: Integer): PByte;
 var
   D:          TVP8Decoder;
-  outSize:    NativeUInt;
-  topBufSize: NativeUInt;
+  outSize:    Integer;
+  topBufSize: Integer;
   topBuf:     PByte;
-  mbInfoSz:   NativeUInt;
+  mbInfoSz:   Integer;
   i:          Integer;
 begin
   Result := nil;
@@ -3832,7 +7976,7 @@ begin
 
   // Allocate output buffer
   D.OutStride := D.PicWidth * D.OutBpp;
-  outSize  := NativeUInt(D.PicHeight) * NativeUInt(D.OutStride);
+  outSize  := D.PicHeight * D.OutStride;
   D.OutBuf := AllocMem(outSize);
 
   // Allocate full-frame YUV planes (size = MB-aligned dimensions)
@@ -3868,10 +8012,12 @@ begin
   for i := 0 to 15 do D.YuvBuf[Y_OFF + i * BPS - 1] := 129;
   for i := 0 to  7 do D.YuvBuf[U_OFF + i * BPS - 1] := 129;
   for i := 0 to  7 do D.YuvBuf[V_OFF + i * BPS - 1] := 129;
-
+  OutTk;
   if VP8DecodeFrame(D) then
   begin
+    OutTk;
     VP8FilterFrame(D);   // in-loop deblocking filter
+    OutTk;
     VP8EmitFrame(D);     // YUV planes -> RGB output
     Result := D.OutBuf;
   end
@@ -3888,6 +8034,7 @@ begin
   if D.FUPlane <> nil then FreeMem(D.FUPlane);
   if D.FVPlane <> nil then FreeMem(D.FVPlane);
   if D.FInfo   <> nil then FreeMem(D.FInfo);
+  OutTk;
 end;
 
 // ============================================================
@@ -3956,6 +8103,7 @@ begin
   Result := nil;
   Width  := 0;
   Height := 0;
+  OutTk;
 
   riffType := ParseRIFF(Data, DataSize, chunkData, chunkSize, isLossless, hasAlpha, alphaData, alphaSize);
   if riffType = 0 then Exit;
@@ -3971,6 +8119,7 @@ begin
       Result := lsBuf;
       Exit;
     end;
+    OutTk;
     // Convert RGBA to target mode
     case Mode of
       csmARGB:

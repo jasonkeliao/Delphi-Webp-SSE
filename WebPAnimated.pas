@@ -74,38 +74,46 @@ type
 
 implementation
 
+//function WebPDecodeBGRA(const data: PByte; data_size: Cardinal; var width, height: Integer): PByte; cdecl; external 'libwebp.dll';
+//procedure WebPFree(ptr: Pointer); cdecl; external 'libwebp.dll';
+
 // =-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 // Little-endian readers (POINTERMATH makes p[i] / p+n valid)
 // =-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 
 function GetLE16(p: PByte): Cardinal; inline;
 begin
-  Result := p[0] or (Cardinal(p[1]) shl 8);
+  Result := PWORD(p)^;
 end;
 
 function GetLE24(p: PByte): Cardinal; inline;
 begin
-  Result := p[0] or (Cardinal(p[1]) shl 8) or (Cardinal(p[2]) shl 16);
+  Result := PCardinal(p)^ and $FFFFFF;
+  //Result := p[0] or (Cardinal(p[1]) shl 8) or (Cardinal(p[2]) shl 16);
 end;
 
 function GetLE32(p: PByte): Cardinal; inline;
 begin
-  Result := p[0] or (Cardinal(p[1]) shl 8) or
-            (Cardinal(p[2]) shl 16) or (Cardinal(p[3]) shl 24);
+  Result := PCardinal(p)^;
+ // Result := p[0] or (Cardinal(p[1]) shl 8) or (Cardinal(p[2]) shl 16) or (Cardinal(p[3]) shl 24);
 end;
 
-function FourCC(const Tag: AnsiString): Cardinal; inline;
-var
-  I: Integer;
-begin
-  if Length(Tag) <> 4 then
-    raise Exception.Create('FourCC tag must be exactly 4 characters');
 
-  Result := 0;
+type
+  TChunkName = Array[0..3] of AnsiChar;
 
-  for I := 1 to 4 do
-    Result := Result or (Cardinal(Byte(Tag[I])) shl ((I - 1) * 8));
-end;
+const
+  Chunk_RIFF: TChunkName = 'RIFF';
+  Chunk_WEBP: TChunkName = 'WEBP';
+  Chunk_ALPH: TChunkName = 'ALPH';
+  Chunk_VP8X: TChunkName = 'VP8X';
+  Chunk_ANIM: TChunkName = 'ANIM';
+  Chunk_ANMF: TChunkName = 'ANMF';
+//  Chunk_VP8X: TChunkName = 'ALPH';
+//function FourCC(const Tag: TChunkName): Cardinal; inline;
+//begin
+//  Result := Cardinal(Tag);
+//end;
 
 // =-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 // Build a stand-alone single-image WebP around a frame bitstream
@@ -117,21 +125,21 @@ end;
 // (so WebPDec's RIFF parser flags the alpha and applies it).
 // =-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 
-function HasAlphChunk(Sub: PByte; SubSize: NativeUInt): Boolean;
+function HasAlphChunk(Sub: PByte; SubSize: Integer): Boolean;
 var
   p: PByte;
-  left: NativeUInt;
-  sz: Cardinal;
+  left: Integer;
+  sz: Integer;
 begin
   Result := False;
   p := Sub;
   left := SubSize;
   while left >= 8 do
   begin
-    sz := GetLE32(p + 4);
-    if GetLE32(p) = FourCC('ALPH') then Exit(True);
+    sz := Integer(GetLE32(p + 4));
+    if GetLE32(p) = Cardinal(Chunk_ALPH) then Exit(True);
     sz := (sz + 1) and (not Cardinal(1));   // 2-byte alignment
-    if NativeUInt(8 + sz) > left then Break;
+    if 8 + sz > left then Break;
     Inc(p, 8 + sz);
     Dec(left, 8 + sz);
   end;
@@ -139,17 +147,18 @@ end;
 
 procedure PutLE32(var Buf: array of Byte; Ofs: Integer; V: Cardinal);
 begin
-  Buf[Ofs]   := Byte(V);
-  Buf[Ofs+1] := Byte(V shr 8);
-  Buf[Ofs+2] := Byte(V shr 16);
-  Buf[Ofs+3] := Byte(V shr 24);
+  PCardinal(@Buf[Ofs])^ := Cardinal(v);
+//  Buf[Ofs]   := Byte(V);
+//  Buf[Ofs+1] := Byte(V shr 8);
+//  Buf[Ofs+2] := Byte(V shr 16);
+//  Buf[Ofs+3] := Byte(V shr 24);
 end;
 
-function BuildContainer(Sub: PByte; SubSize: NativeUInt;
-  FrameW, FrameH: Integer; out Container: TBytes): NativeUInt;
+function BuildContainer(Sub: PByte; SubSize: Integer;
+  FrameW, FrameH: Integer; out Container: TBytes): Integer;
 var
   needVP8X: Boolean;
-  hdrLen, total: NativeUInt;
+  hdrLen, total: Integer;
   o: Integer;
 begin
   needVP8X := HasAlphChunk(Sub, SubSize);
@@ -161,14 +170,14 @@ begin
 
   SetLength(Container, total);
   // RIFF header
-  PutLE32(Container, 0, FourCC('RIFF'));
+  PutLE32(Container, 0, Cardinal(Chunk_RIFF));
   PutLE32(Container, 4, Cardinal(hdrLen + SubSize));   // size after this field
-  PutLE32(Container, 8, FourCC('WEBP'));
+  PutLE32(Container, 8, Cardinal(Chunk_WEBP));
   o := 12;
 
   if needVP8X then
   begin
-    PutLE32(Container, o,   FourCC('VP8X')); Inc(o, 4);
+    PutLE32(Container, o,   Cardinal(Chunk_VP8X)); Inc(o, 4);
     PutLE32(Container, o,   10);             Inc(o, 4);   // chunk size
     Container[o]   := $10;                                // flags: alpha
     Container[o+1] := 0; Container[o+2] := 0; Container[o+3] := 0;
@@ -199,7 +208,8 @@ begin
   sa := Src[3];
   if sa = 255 then
   begin
-    Dst[0] := Src[0]; Dst[1] := Src[1]; Dst[2] := Src[2]; Dst[3] := 255;
+    //Dst[0] := Src[0]; Dst[1] := Src[1]; Dst[2] := Src[2]; Dst[3] := 255;
+    PCardinal(Dst)^ := PCardinal(Src)^;
     Exit;
   end;
   if sa = 0 then Exit;                 // fully transparent source: keep dst
@@ -209,7 +219,8 @@ begin
   oa255 := sa * 255 + da * sa1;        // = out_alpha * 255
   if oa255 = 0 then
   begin
-    Dst[0] := 0; Dst[1] := 0; Dst[2] := 0; Dst[3] := 0;
+    //Dst[0] := 0; Dst[1] := 0; Dst[2] := 0; Dst[3] := 0;
+    PCardinal(Dst)^ := 0;
     Exit;
   end;
   for c := 0 to 2 do
@@ -270,9 +281,9 @@ end;
 procedure TWebPAnimation.LoadFromStream(Stream: TStream);
 var
   Data: TBytes;
-  Size: NativeUInt;
+  Size: Integer;
 begin
-  Size := NativeUInt(Stream.Size - Stream.Position);
+  Size := Stream.Size - Stream.Position;
   if Size < 12 then
     raise EInvalidGraphic.Create('WebP: stream too small');
   SetLength(Data, Size);
@@ -293,11 +304,11 @@ end;
 
 // Decode a single frame bitstream (ANMF payload) into a freshly allocated
 // BGRA buffer of size FrameW*FrameH. Returns nil on failure.
-function DecodeFrameBitstream(Sub: PByte; SubSize: NativeUInt;
+function DecodeFrameBitstream(Sub: PByte; SubSize: Integer;
   FrameW, FrameH: Integer): PByte;
 var
   Container: TBytes;
-  total: NativeUInt;
+  total: Integer;
   w, h: Integer;
 begin
   Result := nil;
@@ -312,11 +323,11 @@ begin
   end;
 end;
 
-procedure TWebPAnimation.DecodeAnimation(Data: PByte; Size: NativeUInt);
+procedure TWebPAnimation.DecodeAnimation(Data: PByte; Size: Integer);
 var
   p, inner, sub, framePix: PByte;
-  left: NativeUInt;
-  cc, sz, vp8xFlags: Cardinal;
+  left, sz: Integer;
+  cc, vp8xFlags: Cardinal;
   hasAnim: Boolean;
   // Frame fields
   fbase: PByte;
@@ -325,7 +336,7 @@ var
   doNotBlend, disposeBg: Boolean;
   // Canvas
   canvas: PByte;
-  canvasBytes: NativeUInt;
+  canvasBytes: Integer;
   row, col, cx, cy: Integer;
   dst, src: PByte;
   bmp: TBitmap;
@@ -341,7 +352,7 @@ begin
 
   if Size < 12 then
     raise EInvalidGraphic.Create('WebP: data too small');
-  if (GetLE32(Data) <> FourCC('RIFF')) or (GetLE32(Data + 8) <> FourCC('WEBP')) then
+  if (PCardinal(Data)^ <> Cardinal(Chunk_RIFF)) or (PCardinal(Data + 8)^ <> Cardinal(Chunk_WEBP)) then
     raise EInvalidGraphic.Create('WebP: not a RIFF/WEBP file');
 
   inner := Data + 12;
@@ -353,21 +364,21 @@ begin
   while left >= 8 do
   begin
     cc := GetLE32(p);
-    sz := GetLE32(p + 4);
-    if (cc = FourCC('VP8X')) and (sz >= 10) then
+    sz := Integer(GetLE32(p + 4));
+    if (cc = Cardinal(Chunk_VP8X)) and (sz >= 10) then
     begin
       vp8xFlags := GetLE32(p + 8);
       hasAnim   := (vp8xFlags and 2) <> 0;
       FWidth    := Integer(GetLE24(p + 8 + 4)) + 1;
       FHeight   := Integer(GetLE24(p + 8 + 7)) + 1;
     end
-    else if (cc = FourCC('ANIM')) and (sz >= 6) then
+    else if (cc = Cardinal(Chunk_ANIM)) and (sz >= 6) then
     begin
       FBgColor   := GetLE32(p + 8);          //BGRA bytes as stored
       FLoopCount := Integer(GetLE16(p + 8 + 4));
     end;
     sz := (sz + 1) and (not Cardinal(1));
-    if NativeUInt(8 + sz) > left then Break;
+    if 8 + sz > left then Break;
     Inc(p, 8 + sz);
     Dec(left, 8 + sz);
   end;
@@ -398,7 +409,7 @@ begin
   // Like libwebp's animation decoder we composite over transparency and treat
   // "dispose to background" as clearing the rectangle to transparent.
 
-  canvasBytes := NativeUInt(FWidth) * NativeUInt(FHeight) * 4;
+  canvasBytes := FWidth * FHeight * 4;
   GetMem(canvas, canvasBytes);
   try
     FillChar(canvas^, canvasBytes, 0);
@@ -409,9 +420,9 @@ begin
     while left >= 8 do
     begin
       cc := GetLE32(p);
-      sz := GetLE32(p + 4);
+      sz := Integer(GetLE32(p + 4));
 
-      if (cc = FourCC('ANMF')) and (sz >= 16) then
+      if (cc = Cardinal(Chunk_ANMF)) and (sz >= 16) then
       begin
         fbase  := p + 8;
         fx     := Integer(GetLE24(fbase + 0)) * 2;
@@ -424,7 +435,7 @@ begin
         disposeBg  := (fflags and 1) <> 0;   // bit0: 1 = dispose to background
 
         sub     := fbase + 16;
-        framePix := DecodeFrameBitstream(sub, NativeUInt(sz) - 16, fw, fh);
+        framePix := DecodeFrameBitstream(sub, sz - 16, fw, fh);
 
         if framePix <> nil then
         begin
@@ -438,12 +449,11 @@ begin
               begin
                 cx := fx + col;
                 if (cx < 0) or (cx >= FWidth) then Continue;
-                src := framePix + (NativeUInt(row) * fw + col) * 4;
-                dst := canvas   + (NativeUInt(cy) * FWidth + cx) * 4;
+                src := framePix + (row * fw + col) * 4;
+                dst := canvas   + (cy * FWidth + cx) * 4;
                 if doNotBlend then
                 begin
-                  dst[0] := src[0]; dst[1] := src[1];
-                  dst[2] := src[2]; dst[3] := src[3];
+                  dst32^ := src32^;
                 end
                 else
                   BlendOver(dst, src);
@@ -470,7 +480,7 @@ begin
               begin
                 cx := fx + col;
                 if (cx < 0) or (cx >= FWidth) then Continue;
-                dst := canvas + (NativeUInt(cy) * FWidth + cx) * 4;
+                dst := canvas + (cy * FWidth + cx) * 4;
                 dst[0] := 0; dst[1] := 0; dst[2] := 0; dst[3] := 0;
               end;
             end;
@@ -478,7 +488,7 @@ begin
       end;
 
       sz := (sz + 1) and (not Cardinal(1));
-      if NativeUInt(8 + sz) > left then break;
+      if 8 + sz > left then break;
       Inc(p, 8 + sz);
       Dec(left, 8 + sz);
     end;
